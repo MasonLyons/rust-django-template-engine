@@ -10,7 +10,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
         --default-toolchain 1.94.0 --profile minimal
 ENV PATH="/root/.cargo/bin:${PATH}"
 RUN python3.13 -m venv /opt/dtlvenv \
-    && /opt/dtlvenv/bin/pip install --no-cache-dir maturin==1.15.0 pytest hypothesis
+    && /opt/dtlvenv/bin/pip install --no-cache-dir maturin==1.15.0 pytest hypothesis jinja2
 ENV CARGO_TARGET_DIR=/ctarget
 COPY docker/dev.sh /usr/local/bin/dev.sh
 ENTRYPOINT ["/usr/local/bin/dev.sh"]

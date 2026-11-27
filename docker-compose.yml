@@ -71,4 +71,4 @@ services:
     environment:
       DJANGO_SPEC: "Django==6.1.*"
       DTL_RELEASE: "1"
-    command: ["python", "benchmarks/bench.py"]
+    command: ["sh", "-c", "python benchmarks/bench.py && python benchmarks/jinja2_bench.py"]

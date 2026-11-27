@@ -349,7 +349,7 @@ Every service rebuilds the extension from your working tree before it runs:
 make test      # pytest on Django 5.2 and 6.1
 make suite     # Django's own template suite on 5.2 and 6.1
 make fuzz      # long fuzz run (DTL_FUZZ_ITERS=20000 make fuzz)
-make bench     # release-build benchmarks
+make bench     # release-build benchmarks (stock Django + Jinja2)
 ```
 
 ## How it works

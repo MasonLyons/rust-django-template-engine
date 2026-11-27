@@ -28,7 +28,7 @@ suite-61:
 fuzz:
 	$(COMPOSE) run --rm -T fuzz
 
-# Release-build benchmark vs stock Django
+# Release-build benchmarks vs stock Django and Jinja2
 bench:
 	$(COMPOSE) run --rm -T bench
 
