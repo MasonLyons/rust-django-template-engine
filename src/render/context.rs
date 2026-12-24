@@ -128,8 +128,10 @@ pub struct Rctx<'py> {
     ctx_dict_ptr: *mut pyo3::ffi::PyTypeObject,
     /// Cached `django.utils.safestring.SafeString` type pointer.
     pub(crate) safe_string_ptr: *mut pyo3::ffi::PyTypeObject,
+    /// Cached `django.template.context.BaseContext` type pointer.
+    pub(crate) basectx_ptr: *mut pyo3::ffi::PyTypeObject,
     /// True when `ctx` is an exact `django.template.context.Context`.
-    is_stock_ctx: bool,
+    pub(crate) is_stock_ctx: bool,
     /// Snapshot of `dicts` entries for fast walks; invalidated by push/pop.
     snapshot: SnapVec<'py>,
     /// Debug rendering info of the template owning `nodes` being rendered:
@@ -190,6 +192,7 @@ impl<'py> Rctx<'py> {
         let h = helpers(py)?;
         let ctx_dict_ptr = h.context_dict.as_ptr().cast::<pyo3::ffi::PyTypeObject>();
         let safe_string_ptr = h.safe_string.as_ptr().cast::<pyo3::ffi::PyTypeObject>();
+        let basectx_ptr = h.basectx_type.as_ptr().cast::<pyo3::ffi::PyTypeObject>();
         Ok(Self {
             ctx,
             engine,
@@ -199,6 +202,7 @@ impl<'py> Rctx<'py> {
             stock_ok: std::cell::OnceCell::new(),
             ctx_dict_ptr,
             safe_string_ptr,
+            basectx_ptr,
             is_stock_ctx,
             dbg: None,
             plain_int_str: None,
@@ -589,6 +593,45 @@ impl<'py> Rctx<'py> {
     pub fn dicts(&self) -> &Bound<'py, PyList> {
         &self.dicts
     }
+
+    /// Temporarily swap `self.snapshot` to `[builtins, layer, optional_csrf]`
+    /// for rendering a parse-proven `ctx_pure` template (reads only context
+    /// keys/flags, never mutates layers or touches `render_context`).
+    pub(crate) fn with_isolated_snapshot<F>(
+        &mut self,
+        layer: Bound<'py, PyAny>,
+        csrf_layer: Option<Bound<'py, PyAny>>,
+        f: F,
+    ) -> PyResult<()>
+    where
+        F: FnOnce(&mut Self) -> PyResult<()>,
+    {
+        let py = self.py();
+        let builtins = stock_builtins_dict(py)?.clone().into_any();
+        let len = if csrf_layer.is_some() { 3 } else { 2 };
+        let mut snap = SnapVec::Inline {
+            buf: [Some(builtins), Some(layer), csrf_layer, None],
+            len,
+        };
+        std::mem::swap(&mut self.snapshot, &mut snap);
+        let res = f(self);
+        self.snapshot = snap;
+        res
+    }
+}
+
+/// Read-only `{"True": True, "False": False, "None": None}` builtins dict
+/// shared by `with_isolated_snapshot` (`ctx_pure` templates never mutate it).
+fn stock_builtins_dict(py: Python<'_>) -> PyResult<&Bound<'_, PyDict>> {
+    static B: PyOnceLock<Py<PyDict>> = PyOnceLock::new();
+    Ok(B.get_or_try_init(py, || -> PyResult<Py<PyDict>> {
+        let b = PyDict::new(py);
+        b.set_item(pyo3::intern!(py, "True"), true)?;
+        b.set_item(pyo3::intern!(py, "False"), false)?;
+        b.set_item(pyo3::intern!(py, "None"), py.None())?;
+        Ok(b.unbind())
+    })?
+    .bind(py))
 }
 
 fn opt_bool(obj: &Bound<'_, PyAny>, attr: &Bound<'_, pyo3::types::PyString>) -> PyResult<Option<bool>> {

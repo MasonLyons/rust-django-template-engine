@@ -45,11 +45,20 @@ fn ff(py: Python<'_>) -> PyResult<&Ff> {
 }
 
 /// A finite `Decimal` as `as_tuple()` reports it: sign, coefficient digits
-/// (ASCII, no leading zeros, never empty) and exponent.
+/// (ASCII, no leading zeros, never empty, max 200 digits) and exponent.
+/// Stored inline on the stack (zero heap allocation).
 struct Dec {
     neg: bool,
-    coef: Vec<u8>,
+    coef: [u8; 201],
+    coef_len: usize,
     exp: i64,
+}
+
+impl Dec {
+    #[inline]
+    fn digits(&self) -> &[u8] {
+        &self.coef[..self.coef_len]
+    }
 }
 
 /// Strict `Decimal(str)` grammar: `[+-]? (digits [. digits?] | . digits)
@@ -106,17 +115,35 @@ fn parse_decimal(s: &str) -> Option<Dec> {
     if i != b.len() {
         return None;
     }
-    let mut coef: Vec<u8> = Vec::with_capacity(int_digits.len() + frac_digits.len());
-    coef.extend_from_slice(int_digits);
-    coef.extend_from_slice(frac_digits);
-    let lead = coef.iter().take_while(|&&c| c == b'0').count();
-    let lead = lead.min(coef.len() - 1);
-    coef.drain(..lead);
     let exp = e - i64::try_from(frac_digits.len()).ok()?;
-    if exp.abs() > 200 || coef.len() > 200 {
+    if exp.abs() > 200 {
         return None;
     }
-    Some(Dec { neg, coef, exp })
+    // Strip leading zeros without allocating.
+    let mut coef = [0u8; 201];
+    let mut coef_len = 0usize;
+    let mut seen_nonzero = false;
+    for &c in int_digits.iter().chain(frac_digits.iter()) {
+        if !seen_nonzero && c == b'0' {
+            continue;
+        }
+        seen_nonzero = true;
+        if coef_len >= 200 {
+            return None;
+        }
+        coef[coef_len] = c;
+        coef_len += 1;
+    }
+    if coef_len == 0 {
+        coef[0] = b'0';
+        coef_len = 1;
+    }
+    Some(Dec {
+        neg,
+        coef,
+        coef_len,
+        exp,
+    })
 }
 
 /// Parsed filter arg: `(p, force_grouping, use_l10n)`; `None` → Python.
@@ -175,17 +202,28 @@ fn len_i64(n: usize) -> i64 {
 
 /// `"%d" % int(d)`.
 fn int_string(dec: &Dec) -> String {
-    let len = len_i64(dec.coef.len());
+    let cd = dec.digits();
+    let len = len_i64(cd.len());
     let mut digits: String = if dec.exp >= 0 {
-        if dec.coef == b"0" {
+        if cd == b"0" {
             "0".to_string()
         } else {
-            let mut s = String::from_utf8_lossy(&dec.coef).into_owned();
+            let mut s = String::with_capacity(cd.len() + to_usize(dec.exp) + 1);
+            if dec.neg {
+                s.push('-');
+            }
+            s.push_str(std::str::from_utf8(cd).unwrap_or_default());
             s.extend(std::iter::repeat_n('0', to_usize(dec.exp)));
-            s
+            return s;
         }
     } else if len + dec.exp > 0 {
-        String::from_utf8_lossy(&dec.coef[..to_usize(len + dec.exp)]).into_owned()
+        let take = to_usize(len + dec.exp);
+        let mut s = String::with_capacity(take + 1);
+        if dec.neg {
+            s.push('-');
+        }
+        s.push_str(std::str::from_utf8(&cd[..take]).unwrap_or_default());
+        return s;
     } else {
         "0".to_string()
     };
@@ -200,31 +238,35 @@ fn fraction_is_zero(dec: &Dec) -> bool {
     if dec.exp >= 0 {
         return true;
     }
+    let cd = dec.digits();
     let frac_len = to_usize(-dec.exp);
-    let len = dec.coef.len();
+    let len = cd.len();
     if frac_len >= len {
-        return dec.coef == b"0";
+        return cd == b"0";
     }
-    dec.coef[len - frac_len..].iter().all(|&c| c == b'0')
+    cd[len - frac_len..].iter().all(|&c| c == b'0')
 }
 
 /// Coefficient of `abs(d).quantize(Decimal(1).scaleb(-places), ROUND_HALF_UP)`.
 fn quantize_coef(dec: &Dec, places: usize) -> Vec<u8> {
+    let cd = dec.digits();
     let target = -len_i64(places);
     if dec.exp >= target {
-        if dec.coef == b"0" {
+        if cd == b"0" {
             return b"0".to_vec();
         }
-        let mut digits = dec.coef.clone();
-        digits.extend(std::iter::repeat_n(b'0', to_usize(dec.exp - target)));
+        let extra = to_usize(dec.exp - target);
+        let mut digits = Vec::with_capacity(cd.len() + extra);
+        digits.extend_from_slice(cd);
+        digits.extend(std::iter::repeat_n(b'0', extra));
         return digits;
     }
     let dropped = to_usize(target - dec.exp);
-    let len = dec.coef.len();
+    let len = cd.len();
     let (mut kept, first_dropped) = match dropped.cmp(&len) {
         std::cmp::Ordering::Greater => (b"0".to_vec(), b'0'),
-        std::cmp::Ordering::Equal => (b"0".to_vec(), dec.coef[0]),
-        std::cmp::Ordering::Less => (dec.coef[..len - dropped].to_vec(), dec.coef[len - dropped]),
+        std::cmp::Ordering::Equal => (b"0".to_vec(), cd[0]),
+        std::cmp::Ordering::Less => (cd[..len - dropped].to_vec(), cd[len - dropped]),
     };
     if first_dropped >= b'5' {
         let mut pos = kept.len();
@@ -248,18 +290,25 @@ fn quantize_coef(dec: &Dec, places: usize) -> Vec<u8> {
 /// The `number` string stock builds from `rounded_d.as_tuple()`.
 fn rounded_number(dec: &Dec, places: usize) -> String {
     let coef = quantize_coef(dec, places);
-    let mut s = String::with_capacity(coef.len() + places + 3);
+    let pad = (places + 1).saturating_sub(coef.len());
+    let total = pad + coef.len();
+    let split = total - places;
+    let mut s = String::with_capacity(total + 2);
     if dec.neg && coef != b"0" {
         s.push('-');
     }
-    let pad = (places + 1).saturating_sub(coef.len());
-    let mut digits = Vec::with_capacity(pad + coef.len());
-    digits.extend(std::iter::repeat_n(b'0', pad));
-    digits.extend_from_slice(&coef);
-    let split = digits.len() - places;
-    s.push_str(std::str::from_utf8(&digits[..split]).unwrap_or_default());
-    s.push('.');
-    s.push_str(std::str::from_utf8(&digits[split..]).unwrap_or_default());
+    if pad >= split {
+        s.extend(std::iter::repeat_n('0', split));
+        s.push('.');
+        s.extend(std::iter::repeat_n('0', pad - split));
+        s.push_str(std::str::from_utf8(&coef).unwrap_or_default());
+    } else {
+        let coef_int = split - pad;
+        s.extend(std::iter::repeat_n('0', pad));
+        s.push_str(std::str::from_utf8(&coef[..coef_int]).unwrap_or_default());
+        s.push('.');
+        s.push_str(std::str::from_utf8(&coef[coef_int..]).unwrap_or_default());
+    }
     s
 }
 
@@ -413,7 +462,7 @@ fn fast<'py>(
     let Some(d) = parse_decimal(text) else {
         return Ok(None);
     };
-    if len_i64(d.coef.len()) + d.exp.abs() > 200 {
+    if len_i64(d.coef_len) + d.exp.abs() > 200 {
         return Ok(Some(input_val));
     }
     let frac_zero = fraction_is_zero(&d);

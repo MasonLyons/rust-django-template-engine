@@ -433,10 +433,14 @@ fn do_inclusion(
             t
         }
     };
+    let k_csrf = pyo3::intern!(py, "csrf_token");
+    let csrf_tok = rctx.get_key(k_csrf)?.filter(|v| !v.is_none());
+    if crate::engine::try_render_isolated_inline(rctx, &t, &dict, csrf_tok.clone(), out)? {
+        return Ok(());
+    }
     let (new_ctx, new_dicts) = rctx.new_context_dicts(&dict)?;
     // Copy across the CSRF token, if present.
-    let k_csrf = pyo3::intern!(py, "csrf_token");
-    if let Some(tok) = rctx.get_key(k_csrf)?.filter(|v| !v.is_none()) {
+    if let Some(tok) = csrf_tok {
         match new_dicts {
             // `Context.__setitem__`: `self.dicts[-1][key] = value`.
             Some(d) => d.get_item(d.len() - 1)?.set_item(k_csrf, tok)?,

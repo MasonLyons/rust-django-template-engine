@@ -583,12 +583,32 @@ fn lookup_bit<'py>(
     // tier 2: attribute lookup
     // Stock tests `isinstance(context, BaseContext)` twice on the miss
     // path (class-attr branch + dir() guard); compute once. Root identity
-    // short-circuits the isinstance call for the common `{{ var }}` walk;
-    // exact builtin containers are never contexts.
-    let is_ctx = current.as_ptr() == rctx.ctx.as_ptr()
-        || (!seq
-            && !current.is_exact_instance_of::<PyDict>()
-            && current.is_instance(helpers(py)?.basectx_type.bind(py))?);
+    // short-circuits the check for `{{ var }}`; exact builtin containers
+    // are never contexts; types keeping `PyObject_GenericGetAttr` cannot
+    // spoof `__class__`, so `PyType_IsSubtype` answers in C without
+    // `PyObject_IsInstance`.
+    let is_ctx = if current.as_ptr() == rctx.ctx.as_ptr() {
+        true
+    } else if seq || current.is_exact_instance_of::<PyDict>() {
+        false
+    } else {
+        // SAFETY: live Python object and cached `BaseContext` type pointer.
+        let generic_getattro = unsafe {
+            let tp = pyo3::ffi::Py_TYPE(current.as_ptr());
+            (*tp).tp_getattro.map(|f| f as usize)
+                == Some(pyo3::ffi::PyObject_GenericGetAttr as *const () as usize)
+        };
+        if generic_getattro {
+            unsafe {
+                pyo3::ffi::PyType_IsSubtype(
+                    pyo3::ffi::Py_TYPE(current.as_ptr()),
+                    rctx.basectx_ptr,
+                ) != 0
+            }
+        } else {
+            current.is_instance(helpers(py)?.basectx_type.bind(py))?
+        }
+    };
     let attr: PyResult<Option<Bound<'py, PyAny>>> = if is_ctx {
         // "Don't return class attributes if the class is the context":
         // truthy `getattr(type(current), bit)` raises AttributeError,

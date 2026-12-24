@@ -443,6 +443,9 @@ fn do_include(rctx: &mut Rctx<'_>, p: &super::TagPayload, out: &mut String) -> P
             Some(v) => v.clone().into_any(),
             None => PyDict::new(py).into_any(),
         };
+        if crate::engine::try_render_isolated_inline(rctx, &template, &seed, None, out)? {
+            return Ok(());
+        }
         let new_ctx = rctx.new_context(&seed)?;
         if crate::engine::try_render_child(py, &template, &new_ctx, None, out)? {
             return Ok(());

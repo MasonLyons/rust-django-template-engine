@@ -5,7 +5,6 @@
 
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::exceptions::PyAttributeError;
 use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyString, PyTuple};
 
 use std::cell::RefCell;
@@ -13,7 +12,7 @@ use std::collections::HashMap;
 
 use super::{annotate, expr_res, expr_res_ign, fns, py_str_of, TagPayload};
 use crate::error::syntax_error;
-use crate::filters::{LocalSlot, TRANS_ACTIVE};
+use crate::filters::LocalSlot;
 
 static URLCONFS: LocalSlot = LocalSlot::new("django.urls.base", "_urlconfs");
 static PREFIXES: LocalSlot = LocalSlot::new("django.urls.base", "_prefixes");
@@ -29,7 +28,6 @@ struct Bits {
     round: Py<PyAny>,
     reverse: Py<PyAny>,
     get_resolver: Py<PyAny>,
-    thread_ident: Py<PyAny>,
     settings: Py<PyAny>,
     safe_string: Py<PyAny>,
     no_reverse_match: Py<PyAny>,
@@ -49,7 +47,6 @@ fn bits(py: Python<'_>) -> PyResult<&'static Bits> {
             round: py.import("builtins")?.getattr("round")?.unbind(),
             reverse: py.import("django.urls")?.getattr("reverse")?.unbind(),
             get_resolver: py.import("django.urls")?.getattr("get_resolver")?.unbind(),
-            thread_ident: py.import("threading")?.getattr("get_ident")?.unbind(),
             settings: py.import("django.conf")?.getattr("settings")?.unbind(),
             safe_string: py
                 .import("django.utils.safestring")?
@@ -234,29 +231,32 @@ pub(crate) fn translate(rctx: &mut Rctx<'_>, p: &TagPayload, out: &mut String) -
     let TagPayload::Translate { msgid, asvar, token } = p else {
         return Ok(());
     };
-    let res = (|| -> PyResult<Option<String>> {
+    let start = out.len();
+    let res = (|| -> PyResult<()> {
         let py = rctx.py();
         let translated = crate::filters::gettext_safe(py, msgid)?;
-        let value = translated.to_str()?.replace("%%", "%");
+        let raw = translated.to_str()?;
         if let Some(name) = asvar {
-            let v = crate::render::value::mark_safe_bound(&PyString::new(py, &value).into_any())?;
+            let v = if raw.contains("%%") {
+                crate::render::value::mark_safe_str(py, &raw.replace("%%", "%"))?
+            } else {
+                crate::render::value::mark_safe_bound(translated.as_any())?
+            };
             rctx.set_item(name, &v)?;
-            return Ok(None);
+            return Ok(());
         }
-        Ok(Some(value))
+        if raw.contains("%%") {
+            out.push_str(&raw.replace("%%", "%"));
+        } else {
+            out.push_str(raw);
+        }
+        Ok(())
     })();
-    match res {
-        Ok(s) => {
-            if let Some(s) = s {
-                out.push_str(&s);
-            }
-            Ok(())
-        }
-        Err(e) => {
-            annotate(rctx, &e, token);
-            Err(e)
-        }
+    if let Err(e) = &res {
+        out.truncate(start);
+        annotate(rctx, e, token);
     }
+    res
 }
 
 /// `LoremNode.render`.
@@ -590,29 +590,13 @@ thread_local! {
     static URL_MEMO: RefCell<Option<UrlMemo>> = const { RefCell::new(None) };
 }
 
-/// Read `data["value"]` from an `asgiref.local._CVar` `ContextVar` (already
-/// imported by `Bits`), replicating `_CVar._storage()`: storage tagged to
-/// another thread was merely inherited and must stay invisible. `None`
-/// means the value is unset (stock `getattr(..., default)` path).
+/// Read `data["value"]` from an `asgiref.local._CVar` `ContextVar` via
+/// the C-API `local_value` helper (`PyContextVar_Get` + `PyThread_get_thread_ident`).
 fn cvar_value<'py>(
-    py: Python<'_>,
+    py: Python<'py>,
     cvar: &Bound<'py, PyAny>,
-    ident: &Bound<'py, PyAny>,
-) -> PyResult<Option<Bound<'py, PyAny>>> {
-    let storage = cvar.call_method1("get", (py.None(),))?;
-    if storage.is_none() {
-        return Ok(None);
-    }
-    let tid = match storage.getattr("thread_id") {
-        Ok(t) => t,
-        Err(e) if e.is_instance_of::<PyAttributeError>(py) => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if !tid.eq(ident)? {
-        return Ok(None);
-    }
-    let data = storage.getattr("data")?.cast_into::<PyDict>()?;
-    data.get_item("value")
+) -> Option<Bound<'py, PyAny>> {
+    crate::filters::local_value(py, cvar).flatten()
 }
 
 /// Exact `str` or exact `SafeString` (lexer output for literals; its
@@ -647,27 +631,23 @@ fn reverse_fast<'py>(
     }
     // Env: get_urlconf() → get_resolver(urlconf); prefix/language from the
     // contextvars, mirroring stock fallbacks. Any unexpected shape bails.
-    let (Some(urlconf_cvar), Some(prefix_cvar), Some(lang_cvar)) =
-        (URLCONFS.cvar(py), PREFIXES.cvar(py), TRANS_ACTIVE.cvar(py))
-    else {
+    let (Some(urlconf_cvar), Some(prefix_cvar)) = (URLCONFS.cvar(py), PREFIXES.cvar(py)) else {
         return Ok(None);
     };
-    let ident = b.thread_ident.bind(py).call0()?;
-    let urlconf = cvar_value(py, &urlconf_cvar, &ident)?;
+    let urlconf = cvar_value(py, &urlconf_cvar);
     let resolver = match urlconf.as_ref() {
         Some(u) => b.get_resolver.bind(py).call1((u,))?,
         None => b.get_resolver.bind(py).call1((py.None(),))?,
     };
-    let prefix = match cvar_value(py, &prefix_cvar, &ident)? {
+    let prefix = match cvar_value(py, &prefix_cvar) {
         Some(p) => p.cast_into::<PyString>()?,
-        None => PyString::new(py, "/").into_any().cast_into::<PyString>()?,
+        None => PyString::intern(py, "/").clone(),
     };
-    let mut language = b.settings.bind(py).getattr("LANGUAGE_CODE")?;
-    if let Some(active) = cvar_value(py, &lang_cvar, &ident)? {
-        if let Ok(l) = active.call_method0("to_language") {
-            language = l;
-        }
-    }
+    let language: Bound<'py, PyAny> = match crate::filters::get_language(py) {
+        Some(Some(l)) => PyString::intern(py, &l).clone().into_any(),
+        Some(None) => py.None().into_bound(py),
+        None => b.settings.bind(py).getattr(pyo3::intern!(py, "LANGUAGE_CODE"))?,
+    };
     let key = ReverseKey {
         view: view.into(),
         args: keys,

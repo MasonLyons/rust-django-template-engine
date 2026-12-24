@@ -843,6 +843,10 @@ pub struct Template {
     /// `render_context` state (`never_touches_rc`), so an inline include
     /// render may skip the rc rebinding (see `try_render_child_inline`).
     rc_quiet: bool,
+    /// Parse-time scan: `rc_quiet` AND provably never mutates `context.dicts`
+    /// or exposes `context` to Python (`is_ctx_pure`), so isolated renders
+    /// (`inclusion_tag`, `include ... only`) can swap `rctx.snapshot` in place.
+    ctx_pure: bool,
     /// Every `{% block %}` of the template (`None`: a bridged node holds
     /// stock blocks), computed on first native extends/block render.
     block_index: PyOnceLock<Option<std::sync::Arc<[crate::tags::blocks::BlockEntry]>>>,
@@ -910,6 +914,7 @@ impl Template {
                 let rc_quiet = !debug
                     && !source.contains(".super")
                     && crate::tags::never_touches_rc(&nodelist);
+                let ctx_pure = rc_quiet && crate::tags::is_ctx_pure(&nodelist);
                 let ed = p
                     .take_extra_data(py)
                     .unwrap_or_else(|| PyDict::new(py).into_any().unbind());
@@ -923,6 +928,7 @@ impl Template {
                     partials_bound: std::sync::atomic::AtomicBool::new(!has_partials),
                     py_nodelist: std::sync::OnceLock::new(),
                     rc_quiet,
+                    ctx_pure,
                     block_index: PyOnceLock::new(),
                     bodies: p.take_bodies(),
                     engine,
@@ -1452,6 +1458,62 @@ pub(crate) fn try_render_child(
         if m > 0 {
             d.del_item(m - 1)?;
         }
+    }
+    res?;
+    Ok(true)
+}
+
+/// Isolated inline fast path for `inclusion_tag` and `{% include ... only %}`:
+/// when `template` is a `ctx_pure` native `Template` sharing `rctx.engine`,
+/// `rctx.ctx` is a stock `Context`, and `values` is a plain `dict`, swap
+/// `rctx.snapshot` to `[builtins, values, optional_csrf]` and render directly
+/// into `out` without allocating a `Context`, `RenderContext`, or `Rctx`.
+pub(crate) fn try_render_isolated_inline<'py>(
+    rctx: &mut Rctx<'py>,
+    template: &Bound<'py, PyAny>,
+    values: &Bound<'py, PyAny>,
+    csrf_token: Option<Bound<'py, PyAny>>,
+    out: &mut String,
+) -> PyResult<bool> {
+    let py = rctx.py();
+    if !rctx.is_stock_ctx || !values.is_exact_instance_of::<PyDict>() {
+        return Ok(false);
+    }
+    let Ok(child) = template.cast_exact::<Template>() else {
+        return Ok(false);
+    };
+    {
+        let t = child.borrow();
+        if !t.ctx_pure || t.engine.bind(py).as_ptr() != rctx.engine.as_ptr() {
+            return Ok(false);
+        }
+    }
+    let stock = if let Some(v) = rctx.stock_ok.get() {
+        *v
+    } else {
+        let v = stock_protocol_types(py, &rctx.ctx, &rctx.render_context()?)?;
+        let _ = rctx.stock_ok.set(v);
+        v
+    };
+    if !stock {
+        return Ok(false);
+    }
+    RENDER_COUNT.fetch_add(1, Ordering::Relaxed);
+    let csrf_layer = match csrf_token {
+        Some(tok) => {
+            let d = PyDict::new(py);
+            d.set_item(intern!(py, "csrf_token"), tok)?;
+            Some(d.into_any())
+        }
+        None => None,
+    };
+    let start = out.len();
+    let res = rctx.with_isolated_snapshot(values.clone(), csrf_layer, |rctx| {
+        let t = child.borrow();
+        nodes::render_list(rctx, &t.nodelist, out)
+    });
+    if res.is_err() {
+        out.truncate(start);
     }
     res?;
     Ok(true)

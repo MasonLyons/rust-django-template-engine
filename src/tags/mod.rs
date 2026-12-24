@@ -279,6 +279,35 @@ pub enum TagPayload {
     },
 }
 
+/// Parse-time scan: `true` when rendering `list` can ONLY read context keys
+/// and flags (`autoescape`/`use_l10n`/`use_tz`) and provably never reads or
+/// mutates `context.dicts`, `render_context`, or exposes `context` to Python
+/// code. Enables isolated-context renders (`inclusion_tag`, `include ... only`)
+/// to swap `rctx.snapshot` in place without allocating a `Context`/`RenderContext`.
+pub(crate) fn is_ctx_pure(list: &NodeList) -> bool {
+    list.nodes.iter().all(|n| match n {
+        Node::Text { .. } | Node::Verbatim { .. } | Node::Comment | Node::Var { .. } => true,
+        Node::Tag { payload, .. } => match &**payload {
+            TagPayload::If { arms, .. } => arms.iter().all(|(_, nl)| is_ctx_pure(nl)),
+            TagPayload::Spaceless { body, .. } => is_ctx_pure(body),
+            TagPayload::Csrf { .. } | TagPayload::Templatetag { .. } | TagPayload::Load { .. } => {
+                true
+            }
+            TagPayload::Now { asvar, .. }
+            | TagPayload::Translate { asvar, .. }
+            | TagPayload::FirstOf { asvar, .. }
+            | TagPayload::WidthRatio { asvar, .. }
+            | TagPayload::Url { asvar, .. } => asvar.is_none(),
+            TagPayload::Static { varname, .. } => varname.is_none(),
+            TagPayload::SimpleTag {
+                spec, target_var, ..
+            } => !spec.takes_context && target_var.is_none(),
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
 /// `child_nodelists` per payload kind, stock attribute order (Block
 /// `nodelist`; If the `nodelist` property = arms in order; For
 /// `nodelist_loop`/`nodelist_empty`; `IfChanged` `nodelist_true`/

@@ -402,26 +402,51 @@ fn cvar_language(py: Python<'_>) -> CvarLang {
 /// minus the asgiref `Local` chain: once `_trans` has resolved `gettext` to
 /// `trans_real.gettext`, the active translation is read from
 /// `trans_real._active`'s contextvar (else the module's `_default`) and its
-/// own `.gettext` is called. `Ok(None)` (caller takes the real Python
-/// function) for an unresolved/patched `_trans` (e.g. `USE_I18N=False`
-/// resolves to `trans_null`), an empty message or an unset `_default`.
+/// own `.gettext` is called. For stock `DjangoTranslation` / `NullTranslations`
+/// instances (whose catalog is immutable after construction), results are
+/// memoized per translation object in a bounded thread-local map.
 fn fast_gettext<'py>(py: Python<'py>, eol: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
-    static MODS: PyOnceLock<(Py<PyDict>, Py<PyDict>, Py<PyAny>)> = PyOnceLock::new();
+    static MODS: PyOnceLock<(
+        Py<PyDict>,
+        Py<PyDict>,
+        Py<PyAny>,
+        Py<pyo3::types::PyType>,
+        Py<pyo3::types::PyType>,
+    )> = PyOnceLock::new();
+    type GtMemo = Option<(Py<PyAny>, HashMap<String, Py<PyAny>>)>;
+    thread_local! {
+        static GT_MEMO: RefCell<GtMemo> = const { RefCell::new(None) };
+    }
     if eol.is_empty() {
         return Ok(None);
     }
-    let (trans_dict, real_dict, real_gettext) = MODS.get_or_try_init(py, || -> PyResult<_> {
-        let tr = py.import("django.utils.translation")?;
-        let real = py.import("django.utils.translation.trans_real")?;
-        Ok((
-            tr.getattr("_trans")?.getattr("__dict__")?.cast_into::<PyDict>()?.unbind(),
-            real.dict().unbind(),
-            real.getattr("gettext")?.unbind(),
-        ))
-    })?;
+    let (trans_dict, real_dict, real_gettext, dt_ty, nt_ty) =
+        MODS.get_or_try_init(py, || -> PyResult<_> {
+            let tr = py.import("django.utils.translation")?;
+            let real = py.import("django.utils.translation.trans_real")?;
+            let dt = real
+                .getattr("DjangoTranslation")?
+                .cast_into::<pyo3::types::PyType>()?
+                .unbind();
+            let nt = py
+                .import("gettext")?
+                .getattr("NullTranslations")?
+                .cast_into::<pyo3::types::PyType>()?
+                .unbind();
+            Ok((
+                tr.getattr("_trans")?.getattr("__dict__")?.cast_into::<PyDict>()?.unbind(),
+                real.dict().unbind(),
+                real.getattr("gettext")?.unbind(),
+                dt,
+                nt,
+            ))
+        })?;
     // `Trans.__getattr__` caches the resolved function on first use;
     // anything else there (trans_null, a patch) → Python path.
-    let Some(resolved) = trans_dict.bind(py).get_item("gettext")? else {
+    let Some(resolved) = trans_dict
+        .bind(py)
+        .get_item(pyo3::intern!(py, "gettext"))?
+    else {
         return Ok(None);
     };
     if !resolved.is(real_gettext.bind(py)) {
@@ -435,12 +460,39 @@ fn fast_gettext<'py>(py: Python<'py>, eol: &str) -> PyResult<Option<Bound<'py, P
     };
     let obj = match active {
         Some(a) => a,
-        None => match real_dict.bind(py).get_item("_default")? {
+        None => match real_dict.bind(py).get_item(pyo3::intern!(py, "_default"))? {
             Some(d) if !d.is_none() => d,
             _ => return Ok(None),
         },
     };
-    Ok(Some(obj.call_method1(pyo3::intern!(py, "gettext"), (eol,))?))
+    let ty = obj.get_type();
+    let cacheable = ty.is(dt_ty.bind(py)) || ty.is(nt_ty.bind(py));
+    if cacheable {
+        let hit = GT_MEMO.with(|m| match &*m.borrow() {
+            Some((prev, map)) if prev.bind(py).is(&obj) => map.get(eol).map(|v| v.clone_ref(py)),
+            _ => None,
+        });
+        if let Some(v) = hit {
+            return Ok(Some(v.into_bound(py)));
+        }
+    }
+    let res = obj.call_method1(pyo3::intern!(py, "gettext"), (eol,))?;
+    if cacheable {
+        GT_MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            match &mut *m {
+                Some((prev, map)) if prev.bind(py).is(&obj) && map.len() < 4096 => {
+                    map.insert(eol.to_string(), res.clone().unbind());
+                }
+                _ => {
+                    let mut map = HashMap::new();
+                    map.insert(eol.to_string(), res.clone().unbind());
+                    *m = Some((obj.clone().unbind(), map));
+                }
+            }
+        });
+    }
+    Ok(Some(res))
 }
 
 /// Which translation `django.utils.translation.<fname>` would consult.
@@ -924,13 +976,44 @@ pub(crate) fn template_localtime_exact<'py>(
     if is_exact_dt && is_utc && tz.is(utc) {
         return Ok(Some(value.clone()));
     }
-    Ok(Some(value.call_method1(pyo3::intern!(py, "astimezone"), (tz,))?))
+    // 1-entry cache for repeated filters on the same immutable `datetime`
+    // and target timezone (e.g. `{{ d|date:'c' }} {{ d|date:"N j, Y" }} {{ d|time:"H:i" }}`).
+    type AstzMemo = Option<(Py<PyAny>, Py<PyAny>, Py<PyAny>)>;
+    thread_local! {
+        static LAST_ASTZ: RefCell<AstzMemo> = const { RefCell::new(None) };
+    }
+    if is_exact_dt {
+        let hit = LAST_ASTZ.with(|c| {
+            c.borrow()
+                .as_ref()
+                .filter(|(d, z, _)| d.bind(py).is(value) && z.bind(py).is(&tz))
+                .map(|(_, _, r)| r.clone_ref(py))
+        });
+        if let Some(r) = hit {
+            return Ok(Some(r.into_bound(py)));
+        }
+    }
+    let res = value.call_method1(pyo3::intern!(py, "astimezone"), (&tz,))?;
+    if is_exact_dt {
+        LAST_ASTZ.with(|c| {
+            *c.borrow_mut() = Some((
+                value.clone().unbind(),
+                tz.clone().unbind(),
+                res.clone().unbind(),
+            ));
+        });
+    }
+    Ok(Some(res))
 }
 
 /// `django.utils.timezone.get_current_timezone()` with `_active` read from
 /// its contextvar; `Ok(None)` when that can't be done natively.
 pub(crate) fn current_timezone(py: Python<'_>) -> PyResult<Option<Bound<'_, PyAny>>> {
     static TZ_MOD: PyOnceLock<(Py<PyDict>, Py<PyAny>)> = PyOnceLock::new();
+    type DefTzMemo = Option<(String, Py<PyAny>)>;
+    thread_local! {
+        static LAST_DEF_TZ: RefCell<DefTzMemo> = const { RefCell::new(None) };
+    }
     let Some(cvar) = TZ_ACTIVE.cvar(py) else {
         return Ok(None);
     };
@@ -948,15 +1031,38 @@ pub(crate) fn current_timezone(py: Python<'_>) -> PyResult<Option<Bound<'_, PyAn
     else {
         return Ok(None);
     };
+    let is_stock = gdt.is(stock_gdt.bind(py));
     // Stock evaluates the `getattr` default eagerly, which is only observable
     // if `get_default_timezone` has been patched/mocked; skip calling the
     // pure stock `@lru_cache` function when an active timezone is set.
     if let Some(tz) = active {
-        if gdt.is(stock_gdt.bind(py)) {
+        if is_stock {
             return Ok(Some(tz));
         }
         let _ = gdt.call0()?;
         return Ok(Some(tz));
+    }
+    if is_stock {
+        if let Some(tz_setting) = setting(py, "TIME_ZONE") {
+            if let Ok(s) = tz_setting.cast_exact::<PyString>() {
+                if let Ok(name) = s.to_str() {
+                    let hit = LAST_DEF_TZ.with(|c| {
+                        c.borrow()
+                            .as_ref()
+                            .filter(|(n, _)| n == name)
+                            .map(|(_, z)| z.clone_ref(py))
+                    });
+                    if let Some(z) = hit {
+                        return Ok(Some(z.into_bound(py)));
+                    }
+                    let z = gdt.call0()?;
+                    LAST_DEF_TZ.with(|c| {
+                        *c.borrow_mut() = Some((name.to_string(), z.clone().unbind()));
+                    });
+                    return Ok(Some(z));
+                }
+            }
+        }
     }
     Ok(Some(gdt.call0()?))
 }
