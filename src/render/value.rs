@@ -205,6 +205,7 @@ fn py_str(v: &Bound<'_, PyAny>) -> PyResult<String> {
 /// blocks are skipped outright and each special is reached via
 /// `trailing_zeros` instead of a bytewise walk. The baseline level needs no
 /// runtime detection, which keeps short strings as cheap as the scalar loop.
+#[cfg(test)]
 pub(crate) fn escape_html(s: &str) -> Option<String> {
     dispatch!(Level::baseline(), simd => escape_html_simd(simd, s))
 }
@@ -248,6 +249,7 @@ fn escape_html_simd_into<S: Simd>(simd: S, s: &str, out: &mut String) {
     out.push_str(&s[last..]);
 }
 
+#[cfg(test)]
 #[expect(
     clippy::inline_always,
     reason = "must inline into the `dispatch!` closure to compile under its SIMD level"
@@ -470,34 +472,71 @@ fn lookup_resolve<'py>(
 /// a Python-visible consumer actually catches it; the miss only carries the
 /// bit and its repr target. Anything else the stock catch-all would see is
 /// kept as a `PyErr`.
-enum Miss<'py> {
+enum Miss<'a, 'py> {
     NotFound {
-        bit: String,
+        bit: &'a str,
         current: Bound<'py, PyAny>,
     },
     Raise(PyErr),
 }
 
-impl From<PyErr> for Miss<'_> {
+impl From<PyErr> for Miss<'_, '_> {
     fn from(e: PyErr) -> Self {
         Miss::Raise(e)
     }
 }
 
 /// Port of `Variable._resolve_lookup`. Root is the live Context object.
-fn resolve_lookup<'py>(
+fn resolve_lookup<'a, 'py>(
     rctx: &mut Rctx<'py>,
-    lookups: &[String],
+    lookups: &'a [String],
     keys: &Keys,
-) -> Result<Bound<'py, PyAny>, Miss<'py>> {
+) -> Result<Bound<'py, PyAny>, Miss<'a, 'py>> {
     let py = rctx.py();
-    let mut current: Bound<'py, PyAny> = rctx.ctx.clone();
+    let interned = keys.get(py, lookups);
+    let Some((first_bit, rest_bits)) = lookups.split_first() else {
+        return Ok(rctx.ctx.clone());
+    };
+    let (first_key, rest_keys) = interned.split_first().ok_or_else(|| {
+        Miss::Raise(pyo3::exceptions::PyRuntimeError::new_err(
+            "keys/lookups length mismatch",
+        ))
+    })?;
+    // Fast path for step 0: root is always `rctx.ctx`, so probe
+    // `get_item_root` directly without cloning `rctx.ctx` or checking
+    // list/tuple/getitem types.
+    let first_step = match rctx.get_item_root(first_key.bind(py))? {
+        Some(v) => {
+            if v.is_callable() {
+                handle_callable(rctx, &v).map_err(Miss::Raise)
+            } else {
+                Ok(v)
+            }
+        }
+        None => {
+            let ctx_ref = rctx.ctx.clone();
+            lookup_step(rctx, &ctx_ref, first_bit.as_str(), first_key.bind(py))
+        }
+    };
+    let mut current = match first_step {
+        Ok(v) => v,
+        Err(m @ Miss::NotFound { .. }) => return Err(m),
+        Err(Miss::Raise(e)) => {
+            if e.value(rctx.py())
+                .getattr("silent_variable_failure")
+                .is_ok_and(|x| x.is_truthy().unwrap_or(false))
+            {
+                return rctx.engine.getattr("string_if_invalid").map_err(Miss::Raise);
+            }
+            return Err(Miss::Raise(e));
+        }
+    };
 
-    for (bit, key) in lookups.iter().zip(keys.get(py, lookups)) {
+    for (bit, key) in rest_bits.iter().zip(rest_keys) {
         // Django wraps the whole body (lookup + callable handling) in one
         // try/except; on silent_variable_failure it assigns
         // string_if_invalid and falls out of the loop entirely.
-        let step = lookup_step(rctx, &current, bit, key.bind(py));
+        let step = lookup_step(rctx, &current, bit.as_str(), key.bind(py));
         current = match step {
             Ok(v) => v,
             Err(m @ Miss::NotFound { .. }) => return Err(m),
@@ -517,12 +556,12 @@ fn resolve_lookup<'py>(
 
 /// One loop iteration: `lookup_bit` + callable handling, wrapped like
 /// Django's single try/except around both.
-fn lookup_step<'py>(
+fn lookup_step<'a, 'py>(
     rctx: &mut Rctx<'py>,
     current: &Bound<'py, PyAny>,
-    bit: &str,
+    bit: &'a str,
     key: &Bound<'py, PyString>,
-) -> Result<Bound<'py, PyAny>, Miss<'py>> {
+) -> Result<Bound<'py, PyAny>, Miss<'a, 'py>> {
     let mut current = lookup_bit(rctx, current, bit, key)?;
     if current.is_callable() {
         current = handle_callable(rctx, &current)?;
@@ -532,13 +571,21 @@ fn lookup_step<'py>(
 
 /// Three-tier lookup: getitem → attribute → list-index. Escapes to the
 /// caller's catch-all with VDX or pass-through exceptions.
-fn lookup_bit<'py>(
+fn lookup_bit<'a, 'py>(
     rctx: &mut Rctx<'py>,
     current: &Bound<'py, PyAny>,
-    bit: &str,
+    bit: &'a str,
     key: &Bound<'py, PyString>,
-) -> Result<Bound<'py, PyAny>, Miss<'py>> {
+) -> Result<Bound<'py, PyAny>, Miss<'a, 'py>> {
     let py = current.py();
+
+    // `None` has no `__getitem__`, no non-dunder attributes, and no index.
+    if current.is_none() && !bit.starts_with('_') {
+        return Err(Miss::NotFound {
+            bit,
+            current: current.clone(),
+        });
+    }
 
     // Exact list/tuple: `current[bit]` with a str bit is always a TypeError
     // and neither type has (or can gain) an attribute named like an int, so
@@ -547,7 +594,7 @@ fn lookup_bit<'py>(
     if seq {
         if let Some(n) = ascii_int_bit(bit) {
             return seq_index(current, n).ok_or_else(|| Miss::NotFound {
-                bit: bit.to_string(),
+                bit,
                 current: current.clone(),
             });
         }
@@ -660,7 +707,7 @@ fn lookup_bit<'py>(
         }
     } else if matches!(head, Some(b) if b.is_ascii_alphabetic() || b == b'_') {
         return Err(Miss::NotFound {
-            bit: bit.to_string(),
+            bit,
             current: current.clone(),
         });
     } else {
@@ -679,7 +726,7 @@ fn lookup_bit<'py>(
                 || matches_err::<PyTypeError>(py, &e) =>
         {
             Err(Miss::NotFound {
-                bit: bit.to_string(),
+                bit,
                 current: current.clone(),
             })
         }
@@ -804,15 +851,15 @@ fn type_has_getitem(current: &Bound<'_, PyAny>) -> bool {
 }
 
 /// `int(bit)` mapped to VDX on failure (stock's tier-3 outcome).
-fn int_or_vdx<'py>(
+fn int_or_vdx<'a, 'py>(
     py: Python<'py>,
-    bit: &str,
+    bit: &'a str,
     current: &Bound<'py, PyAny>,
-) -> Result<Bound<'py, PyAny>, Miss<'py>> {
+) -> Result<Bound<'py, PyAny>, Miss<'a, 'py>> {
     match helpers(py)?.int_builtin.bind(py).call1((bit,)) {
         Ok(v) => Ok(v),
         Err(_) => Err(Miss::NotFound {
-            bit: bit.to_string(),
+            bit,
             current: current.clone(),
         }),
     }
@@ -1211,6 +1258,78 @@ pub(crate) fn filter_expression_render_into<'py>(
         let obj = filter_expression_resolve(rctx, fe, filters)?;
         return render_value_in_context_into(rctx, &obj, out);
     };
+    // Fusion for `... | <NativeIntoFn> | default:arg` (e.g.
+    // `{{ p.tags|join:", "|default:"-" }}`): run the penultimate filter
+    // directly into `out`; if non-empty, `default` is a no-op (any non-empty
+    // `str` is truthy), otherwise render `arg` directly into `out`.
+    if last.native_into.is_none()
+        && crate::filters::is_default_native(last.native)
+        && last.args.len() == 1
+    {
+        if let Some((prev, prefix)) = init.split_last() {
+            if let Some(prev_into) = prev.native_into {
+                let mut obj = match resolve_base(rctx, fe, false)? {
+                    BaseVal::Value(v) => v,
+                    BaseVal::Invalid(v) => return render_value_in_context_into(rctx, &v, out),
+                };
+                for bf in prefix {
+                    obj = apply_filter(rctx, bf, obj)?;
+                }
+                let one: [Bound<'py, PyAny>; 1];
+                let two: [Bound<'py, PyAny>; 2];
+                let many: Vec<Bound<'py, PyAny>>;
+                let arg_vals: &[Bound<'py, PyAny>] = match prev.args.as_slice() {
+                    [] => &[],
+                    [a0] => {
+                        one = [filter_arg_value(rctx, a0)?];
+                        &one
+                    }
+                    [a0, a1] => {
+                        two = [filter_arg_value(rctx, a0)?, filter_arg_value(rctx, a1)?];
+                        &two
+                    }
+                    args => {
+                        let mut v = Vec::with_capacity(args.len());
+                        for arg in args {
+                            v.push(filter_arg_value(rctx, arg)?);
+                        }
+                        many = v;
+                        &many
+                    }
+                };
+                let obj = if prev.expects_localtime {
+                    template_localtime(rctx, obj)?
+                } else {
+                    obj
+                };
+                let input_was_safe = prev.is_safe && is_safe_data(&obj)?;
+                let coerced_safe = prev.is_safe
+                    && prev.string_coerced
+                    && !input_was_safe
+                    && !(obj.is_exact_instance_of::<PyString>()
+                        || obj.is_exact_instance_of::<PyInt>()
+                        || obj.is_exact_instance_of::<PyFloat>()
+                        || obj.is_exact_instance_of::<PyBool>()
+                        || obj.is_none())
+                    && is_safe_data(obj.str()?.as_any())?;
+                let ae = if prev.needs_autoescape {
+                    Some(rctx.autoescape()?)
+                } else {
+                    None
+                };
+                let escape = rctx.autoescape()? && !(input_was_safe || coerced_safe);
+                let mark = out.len();
+                if prev_into(rctx, &obj, arg_vals, ae, escape, out)? {
+                    let default_arg = filter_arg_value(rctx, &last.args[0])?;
+                    if out.len() == mark {
+                        return render_value_in_context_into(rctx, &default_arg, out);
+                    }
+                    return Ok(());
+                }
+                out.truncate(mark);
+            }
+        }
+    }
     let Some(nf_into) = last.native_into else {
         let obj = filter_expression_resolve(rctx, fe, filters)?;
         return render_value_in_context_into(rctx, &obj, out);

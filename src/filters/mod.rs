@@ -76,6 +76,10 @@ pub type NativeIntoFn = for<'py> fn(
     &mut String,
 ) -> PyResult<bool>;
 
+pub(crate) fn is_default_native(nf: Option<NativeFn>) -> bool {
+    nf.is_some_and(|f| std::ptr::fn_addr_eq(f, misc::default as NativeFn))
+}
+
 fn lookup_into(name: &str) -> Option<NativeIntoFn> {
     match name {
         "floatformat" => Some(floatformat::floatformat_into),
@@ -345,6 +349,7 @@ fn intern_key<'py>(py: Python<'py>, name: &str) -> Option<&'py Bound<'py, PyStri
         "USE_TZ" => pyo3::intern!(py, "USE_TZ"),
         "TIME_ZONE" => pyo3::intern!(py, "TIME_ZONE"),
         "USE_THOUSAND_SEPARATOR" => pyo3::intern!(py, "USE_THOUSAND_SEPARATOR"),
+        "URLIZE_ASSUME_HTTPS" => pyo3::intern!(py, "URLIZE_ASSUME_HTTPS"),
         _ => return None,
     })
 }
@@ -1098,8 +1103,13 @@ pub(crate) fn template_localtime_exact<'py>(
     value: &Bound<'py, PyAny>,
     use_tz: Option<bool>,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
-    use pyo3::types::{PyDateTime, PyTzInfoAccess};
+    use pyo3::types::{PyDate, PyDateTime, PyTzInfoAccess};
     let py = value.py();
+    // Exact `datetime.date` (not `datetime.datetime`): `isinstance(value, datetime)`
+    // is False in stock `template_localtime`, so it is always the identity.
+    if value.get_type().as_ptr() == py.get_type::<PyDate>().as_ptr() {
+        return Ok(Some(value.clone()));
+    }
     if !is_stock_datetime(value) {
         return Ok(None);
     }

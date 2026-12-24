@@ -32,7 +32,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyString, PyType};
 
 use crate::render::context::Rctx;
-use crate::render::value::{escape_html, helpers, is_safe_data, mark_safe_bound, mark_safe_str};
+use crate::render::value::{escape_html_into, helpers, is_safe_data, mark_safe_bound, mark_safe_str};
 
 use super::utils;
 
@@ -282,16 +282,28 @@ fn pristine(py: Python<'_>, st: &UrlizerState) -> PyResult<bool> {
             st.validated_tag.store(tag, Ordering::Relaxed);
         }
     }
-    match st.html_dict.bind(py).get_item("urlizer")? {
+    match st.html_dict.bind(py).get_item(pyo3::intern!(py, "urlizer"))? {
         Some(i) if i.is(st.instance.bind(py)) => {}
         _ => return Ok(false),
     }
-    for k in st.instance_dict.bind(py).keys() {
-        let Ok(k) = k.cast::<PyString>() else {
-            return Ok(false);
-        };
-        if !CACHED_PROPS.contains(&k.to_str()?) {
-            return Ok(false);
+    let inst_dict = st.instance_dict.bind(py);
+    if !inst_dict.is_empty() {
+        let mut pos: pyo3::ffi::Py_ssize_t = 0;
+        let mut key: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+        let mut val: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+        // SAFETY: `inst_dict` is a live `PyDict` and the GIL is held; we do not
+        // mutate `inst_dict` during iteration.
+        while unsafe {
+            pyo3::ffi::PyDict_Next(inst_dict.as_ptr(), &raw mut pos, &raw mut key, &raw mut val)
+        } != 0
+        {
+            let k = unsafe { Bound::from_borrowed_ptr(py, key) };
+            let Ok(k) = k.cast::<PyString>() else {
+                return Ok(false);
+            };
+            if !CACHED_PROPS.contains(&k.to_str()?) {
+                return Ok(false);
+            }
         }
     }
     Ok(true)
@@ -320,11 +332,9 @@ struct Opts {
     assume_https: Option<bool>,
 }
 
+#[inline]
 fn push_escaped(out: &mut String, s: &str) {
-    match escape_html(s) {
-        Some(e) => out.push_str(&e),
-        None => out.push_str(s),
-    }
+    escape_html_into(s, out);
 }
 
 /// The non-URL outcome: `mark_safe(word)` / `escape(word)` / `word`.
