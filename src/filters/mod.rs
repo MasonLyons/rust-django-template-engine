@@ -1322,20 +1322,26 @@ pub(crate) fn get_format<'py>(
 /// Local()` on `setting_changed` and in the translation autoreloader), so
 /// the global is re-read on every call and the cvar is re-derived whenever
 /// it names a different `Local` object.
+pub(crate) type LocalSlotCache = RefCell<Option<(Py<PyAny>, Py<PyAny>)>>;
+
 pub(crate) struct LocalSlot {
     module: &'static str,
     name: &'static str,
     dict: PyOnceLock<(Py<PyDict>, Py<PyString>)>,
-    cached: std::sync::Mutex<Option<(Py<PyAny>, Py<PyAny>)>>,
+    tls: &'static std::thread::LocalKey<LocalSlotCache>,
 }
 
 impl LocalSlot {
-    pub(crate) const fn new(module: &'static str, name: &'static str) -> Self {
+    pub(crate) const fn new(
+        module: &'static str,
+        name: &'static str,
+        tls: &'static std::thread::LocalKey<LocalSlotCache>,
+    ) -> Self {
         Self {
             module,
             name,
             dict: PyOnceLock::new(),
-            cached: std::sync::Mutex::new(None),
+            tls,
         }
     }
 
@@ -1352,25 +1358,38 @@ impl LocalSlot {
             })
             .ok()?;
         let local = dict.bind(py).get_item(key.bind(py)).ok()??;
-        let mut cached = self.cached.lock().ok()?;
-        if let Some((l, c)) = cached.as_ref() {
-            if l.bind(py).is(&local) {
-                return Some(c.bind(py).clone());
-            }
+        if let Some(hit) = self.tls.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .filter(|(l, _)| l.bind(py).is(&local))
+                .map(|(_, c)| c.bind(py).clone())
+        }) {
+            return Some(hit);
         }
         let cvar = local
             .getattr(pyo3::intern!(py, "_storage"))
             .ok()?
             .getattr(pyo3::intern!(py, "_data"))
             .ok()?;
-        *cached = Some((local.unbind(), cvar.clone().unbind()));
+        self.tls.with(|slot| {
+            *slot.borrow_mut() = Some((local.unbind(), cvar.clone().unbind()));
+        });
         Some(cvar)
     }
 }
 
-pub(crate) static TRANS_ACTIVE: LocalSlot =
-    LocalSlot::new("django.utils.translation.trans_real", "_active");
-pub(crate) static TZ_ACTIVE: LocalSlot = LocalSlot::new("django.utils.timezone", "_active");
+thread_local! {
+    static TRANS_ACTIVE_TLS: LocalSlotCache = const { RefCell::new(None) };
+    static TZ_ACTIVE_TLS: LocalSlotCache = const { RefCell::new(None) };
+}
+
+pub(crate) static TRANS_ACTIVE: LocalSlot = LocalSlot::new(
+    "django.utils.translation.trans_real",
+    "_active",
+    &TRANS_ACTIVE_TLS,
+);
+pub(crate) static TZ_ACTIVE: LocalSlot =
+    LocalSlot::new("django.utils.timezone", "_active", &TZ_ACTIVE_TLS);
 
 /// Cached Python utilities used by the native filter bodies. One process
 /// wide init; `PyOnceLock` (GIL-safe) like `value::HELPERS`.

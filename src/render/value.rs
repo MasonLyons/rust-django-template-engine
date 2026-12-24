@@ -634,13 +634,14 @@ fn lookup_bit<'a, 'py>(
     // are never contexts; types keeping `PyObject_GenericGetAttr` cannot
     // spoof `__class__`, so `PyType_IsSubtype` answers in C without
     // `PyObject_IsInstance`.
+    let mut generic_getattro = false;
     let is_ctx = if current.as_ptr() == rctx.ctx.as_ptr() {
         true
     } else if seq || current.is_exact_instance_of::<PyDict>() {
         false
     } else {
         // SAFETY: live Python object and cached `BaseContext` type pointer.
-        let generic_getattro = unsafe {
+        generic_getattro = unsafe {
             let tp = pyo3::ffi::Py_TYPE(current.as_ptr());
             (*tp).tp_getattro.map(|f| f as usize)
                 == Some(pyo3::ffi::PyObject_GenericGetAttr as *const () as usize)
@@ -671,8 +672,12 @@ fn lookup_bit<'a, 'py>(
             },
             Ok(None) | Err(_) => Ok(None),
         }
-    } else if let Some(probe) = generic_attr_probe(current, key) {
-        probe
+    } else if generic_getattro {
+        if let Some(probe) = generic_attr_probe(current, key) {
+            probe
+        } else {
+            current.getattr(key).map(Some)
+        }
     } else {
         current.getattr(key).map(Some)
     };
@@ -753,12 +758,10 @@ fn generic_attr_probe<'py>(
     key: &Bound<'py, PyString>,
 ) -> Option<PyResult<Option<Bound<'py, PyAny>>>> {
     use pyo3::ffi;
-    // SAFETY: slot reads and borrowed type-cache lookups on live objects.
+    // Caller already verified `tp_getattro == PyObject_GenericGetAttr`.
+    // SAFETY: borrowed type-cache lookup on a live object.
     unsafe {
         let tp = ffi::Py_TYPE(current.as_ptr());
-        if (*tp).tp_getattro.map(|f| f as usize) != Some(ffi::PyObject_GenericGetAttr as *const () as usize) {
-            return None;
-        }
         if !_PyType_Lookup(tp, key.as_ptr()).is_null() {
             return None;
         }
@@ -1687,15 +1690,6 @@ fn val_types(py: Python<'_>) -> PyResult<&ValTypes> {
 
 /// Autoescape the native output (`conditional_escape` of a plain `str` is
 /// `escape`), or pass it through when autoescape is off.
-fn finish_into(rctx: &Rctx<'_>, s: &str, out: &mut String) -> PyResult<()> {
-    if rctx.autoescape()? {
-        escape_html_into(s, out);
-    } else {
-        out.push_str(s);
-    }
-    Ok(())
-}
-
 /// Native `render_value_in_context` for the common non-`str`/`int` value
 /// types, byte-identical with the stock chain:
 /// - `None` / exact `bool`: `localize` returns `str(value)` (bool) or the
@@ -1808,29 +1802,48 @@ fn native_render_into<'py>(
         let Ok(fmt) = fmt.to_str() else {
             return Ok(Native::Localtimed(v));
         };
-        return match crate::filters::dates::format_exact(py, &v, fmt)? {
-            Some(s) => {
-                finish_into(rctx, &s, out)?;
-                Ok(Native::Done)
-            }
-            None => Ok(Native::Localtimed(v)),
+        return if crate::filters::dates::format_exact_into(py, &v, fmt, rctx.autoescape()?, out)? {
+            Ok(Native::Done)
+        } else {
+            Ok(Native::Localtimed(v))
         };
     }
     // Generic objects: both `isinstance` chains miss iff the class is none
     // of the localizable bases AND `__class__` is not overridden (a proxy
     // reporting another class, e.g. `SimpleLazyObject`, keeps Python).
-    match value.getattr(pyo3::intern!(py, "__class__")) {
-        Ok(c) if c.is(&ty) => {}
-        _ => return Ok(Native::Python),
-    }
-    if ty.is_subclass_of::<PyString>()?
-        || ty.is_subclass_of::<PyInt>()?
-        || ty.is_subclass_of::<PyFloat>()?
-        || ty.is_subclass(vt.decimal.bind(py))?
-        || ty.is_subclass(vt.date.bind(py))?
-        || ty.is_subclass(vt.time.bind(py))?
     {
-        return Ok(Native::Python);
+        use pyo3::ffi;
+        let tp = ty.as_ptr().cast::<ffi::PyTypeObject>();
+        // SAFETY: live type pointers and GIL held.
+        let (same_class, is_localizable) = unsafe {
+            let generic = (*tp).tp_getattro.map(|f| f as usize)
+                == Some(ffi::PyObject_GenericGetAttr as *const () as usize);
+            let k_class = pyo3::intern!(py, "__class__").as_ptr();
+            let same = if generic
+                && _PyType_Lookup(tp, k_class)
+                    == _PyType_Lookup(&raw mut ffi::PyBaseObject_Type, k_class)
+            {
+                true
+            } else {
+                matches!(value.getattr(pyo3::intern!(py, "__class__")), Ok(c) if c.is(&ty))
+            };
+            if !same {
+                (false, false)
+            } else {
+                let flags = (*tp).tp_flags;
+                let loc = (flags
+                    & (ffi::Py_TPFLAGS_UNICODE_SUBCLASS | ffi::Py_TPFLAGS_LONG_SUBCLASS))
+                    != 0
+                    || ffi::PyType_IsSubtype(tp, &raw mut ffi::PyFloat_Type) != 0
+                    || ffi::PyType_IsSubtype(tp, vt.decimal.as_ptr().cast()) != 0
+                    || ffi::PyType_IsSubtype(tp, vt.date.as_ptr().cast()) != 0
+                    || ffi::PyType_IsSubtype(tp, vt.time.as_ptr().cast()) != 0;
+                (true, loc)
+            }
+        };
+        if !same_class || is_localizable {
+            return Ok(Native::Python);
+        }
     }
     let s = match crate::filters::lazy_gettext_str(value)? {
         Some(s) => s,
@@ -1846,11 +1859,11 @@ fn native_render_into<'py>(
             return Ok(Native::Done);
         }
     }
-    let h = helpers(py)?;
-    if s.get_type().is(h.safe_string.bind(py)) {
+    if std::ptr::eq(s.get_type().as_ptr().cast(), rctx.safe_string_ptr) {
         out.push_str(&s.to_string_lossy());
         return Ok(Native::Done);
     }
+    let h = helpers(py)?;
     let esc = h.conditional_escape.bind(py).call1((s,))?;
     out.push_str(&esc.str()?.to_string_lossy());
     Ok(Native::Done)

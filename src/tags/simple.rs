@@ -14,8 +14,12 @@ use super::{annotate, expr_res, expr_res_ign, fns, py_str_of, TagPayload};
 use crate::error::syntax_error;
 use crate::filters::LocalSlot;
 
-static URLCONFS: LocalSlot = LocalSlot::new("django.urls.base", "_urlconfs");
-static PREFIXES: LocalSlot = LocalSlot::new("django.urls.base", "_prefixes");
+thread_local! {
+    static URLCONFS_TLS: crate::filters::LocalSlotCache = const { RefCell::new(None) };
+    static PREFIXES_TLS: crate::filters::LocalSlotCache = const { RefCell::new(None) };
+}
+static URLCONFS: LocalSlot = LocalSlot::new("django.urls.base", "_urlconfs", &URLCONFS_TLS);
+static PREFIXES: LocalSlot = LocalSlot::new("django.urls.base", "_prefixes", &PREFIXES_TLS);
 use crate::render::context::Rctx;
 use crate::render::value::{self, helpers};
 

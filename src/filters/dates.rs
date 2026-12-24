@@ -299,17 +299,35 @@ fn push_i32(out: &mut String, v: i32) {
 /// Write `value.isoformat()` directly into `out` for an exact `datetime`
 /// (or `tz.datetimeobject`) or `date`.
 fn push_iso_into(value: &Bound<'_, PyAny>, out: &mut String) -> PyResult<()> {
-    use pyo3::types::PyTzInfoAccess;
+    use pyo3::types::{PyDelta, PyDeltaAccess, PyTzInfoAccess};
     let py = value.py();
     if super::is_stock_datetime(value) {
         if let Ok(dt) = value.cast::<PyDateTime>() {
             let tz = dt.get_tzinfo();
-            let suffix = match tz {
-                None => Some(""),
-                Some(ref t) if t.is(super::py_utc(py)?) => Some("+00:00"),
-                Some(_) => None,
+            let offset_us: Option<Option<i128>> = match tz {
+                None => Some(None),
+                Some(ref t) if t.is(super::py_utc(py)?) => Some(Some(0)),
+                Some(ref t) => {
+                    let off = t.call_method1(pyo3::intern!(py, "utcoffset"), (value,))?;
+                    if off.is_none() {
+                        Some(None)
+                    } else if let Ok(delta) = off.cast_exact::<PyDelta>() {
+                        let days = i128::from(delta.get_days());
+                        let secs = i128::from(delta.get_seconds());
+                        let usecs = i128::from(delta.get_microseconds());
+                        let total = days * 86_400_000_000 + secs * 1_000_000 + usecs;
+                        // CPython requires -24h < utcoffset < +24h; if out of range, fall back so Python raises.
+                        if total.abs() < 86_400_000_000 {
+                            Some(Some(total))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
             };
-            if let Some(suf) = suffix {
+            if let Some(off_opt) = offset_us {
                 push_4d(out, dt.get_year());
                 out.push('-');
                 push_2d(out, u32::from(dt.get_month()));
@@ -326,7 +344,31 @@ fn push_iso_into(value: &Bound<'_, PyAny>, out: &mut String) -> PyResult<()> {
                     out.push('.');
                     push_6d(out, us);
                 }
-                out.push_str(suf);
+                if let Some(total) = off_opt {
+                    if total < 0 {
+                        out.push('-');
+                    } else {
+                        out.push('+');
+                    }
+                    let abs = total.unsigned_abs();
+                    let hh = (abs / 3_600_000_000) as u32;
+                    let rem = abs % 3_600_000_000;
+                    let mm = (rem / 60_000_000) as u32;
+                    let rem = rem % 60_000_000;
+                    let ss = (rem / 1_000_000) as u32;
+                    let us = (rem % 1_000_000) as u32;
+                    push_2d(out, hh);
+                    out.push(':');
+                    push_2d(out, mm);
+                    if ss != 0 || us != 0 {
+                        out.push(':');
+                        push_2d(out, ss);
+                        if us != 0 {
+                            out.push('.');
+                            push_6d(out, us);
+                        }
+                    }
+                }
                 return Ok(());
             }
         }
@@ -824,7 +866,7 @@ fn try_native_into(
     run_program_into(py, fmt, &fields, escape, out)
 }
 
-fn format_exact_into(
+pub(crate) fn format_exact_into(
     py: Python<'_>,
     value: &Bound<'_, PyAny>,
     fmt: &str,
