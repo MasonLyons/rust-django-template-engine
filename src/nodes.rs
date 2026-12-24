@@ -223,8 +223,7 @@ fn resolve_and_render_into(
     filters: &[BoundFilter],
     out: &mut String,
 ) -> PyResult<()> {
-    let obj = value::filter_expression_resolve(rctx, fe, filters)?;
-    value::render_value_in_context_into(rctx, &obj, out)
+    value::filter_expression_render_into(rctx, fe, filters, out)
 }
 
 /// `Var`-identical generic render of a rewritten `FlVar` (empty slot stack,

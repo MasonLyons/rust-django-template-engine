@@ -59,6 +59,74 @@ pub type NativeFn = for<'py> fn(
     Option<bool>,
 ) -> PyResult<Bound<'py, PyAny>>;
 
+/// Optional terminal-filter fast path: when this filter is the final step of
+/// a `{{ ... }}` `Node::Var`, it writes its rendered output directly into
+/// `out` without allocating an intermediate Python `PyString` or `SafeString`.
+///
+/// `escape` is `true` when plain (non-`SafeData`) output must be HTML-escaped
+/// (i.e. `autoescape && !inherited_safe`). Returns `Ok(true)` if rendered
+/// directly into `out`, or `Ok(false)` to fall back to the normal `NativeFn`
+/// path.
+pub type NativeIntoFn = for<'py> fn(
+    &mut Rctx<'py>,
+    &Bound<'py, PyAny>,
+    &[Bound<'py, PyAny>],
+    Option<bool>,
+    bool,
+    &mut String,
+) -> PyResult<bool>;
+
+fn lookup_into(name: &str) -> Option<NativeIntoFn> {
+    match name {
+        "floatformat" => Some(floatformat::floatformat_into),
+        "date" => Some(dates::date_into),
+        "time" => Some(dates::time_into),
+        "join" => Some(lists::join_into),
+        "urlize" => Some(urlize::urlize_into),
+        "urlizetrunc" => Some(urlize::urlizetrunc_into),
+        "filesizeformat" => Some(numbers::filesizeformat_into),
+        "capfirst" => Some(strings::capfirst_into),
+        "upper" => Some(strings::upper_into),
+        "lower" => Some(strings::lower_into),
+        "truncatewords" => Some(strings::truncatewords_into),
+        _ => None,
+    }
+}
+
+/// Terminal-render native overlay matching `native_for`.
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) fn native_into_for(
+    _py: Python<'_>,
+    func: &Bound<'_, PyAny>,
+    name: &str,
+) -> PyResult<Option<NativeIntoFn>> {
+    let Some(nf) = lookup_into(name) else {
+        let module: String = func
+            .getattr("__module__")
+            .and_then(|m| m.extract())
+            .unwrap_or_default();
+        if module == "django.contrib.humanize.templatetags.humanize" {
+            let qualname: String = func
+                .getattr("__qualname__")
+                .and_then(|m| m.extract())
+                .unwrap_or_default();
+            if qualname == "intcomma" {
+                return Ok(Some(humanize::intcomma_into));
+            }
+        }
+        return Ok(None);
+    };
+    let module: String = func
+        .getattr("__module__")
+        .and_then(|m| m.extract())
+        .unwrap_or_default();
+    if module == "django.template.defaultfilters" {
+        Ok(Some(nf))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Native implementation for a stock built-in name, `None` for filters that
 /// stay bridged (`dictsort`, `dictsortreversed`) or unknown names.
 pub(crate) fn lookup(name: &str) -> Option<NativeFn> {

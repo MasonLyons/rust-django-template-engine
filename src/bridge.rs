@@ -129,6 +129,7 @@ pub fn bridge_library_filters(
         let func = pair.get_item(1)?;
         let meta = filter_meta(py, &func, ver)?;
         let native = crate::filters::native_for(py, &func, &name)?;
+        let native_into = crate::filters::native_into_for(py, &func, &name)?;
         out.insert(
             name,
             PyFilterEntry {
@@ -137,6 +138,7 @@ pub fn bridge_library_filters(
                 expects_localtime: meta.expects_localtime,
                 is_safe: meta.is_safe,
                 native,
+                native_into,
                 string_coerced: meta.string_coerced,
                 func: func.unbind(),
             },
@@ -447,6 +449,7 @@ impl ShimParser {
             }
             let meta = filter_meta(py, &func, ver)?;
             let native = crate::filters::native_for(py, &func, &name)?;
+            let native_into = crate::filters::native_into_for(py, &func, &name)?;
             filters.insert(
                 name,
                 PyFilterEntry {
@@ -455,6 +458,7 @@ impl ShimParser {
                     expects_localtime: meta.expects_localtime,
                     is_safe: meta.is_safe,
                     native,
+                    native_into,
                     func: func.unbind(),
                     string_coerced: meta.string_coerced,
                 },

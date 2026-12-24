@@ -699,6 +699,66 @@ fn resolve_format<'a>(
     Ok(Some(std::borrow::Cow::Owned(v.extract()?)))
 }
 
+/// Terminal-render fast path for `{{ d|date:... }}`.
+pub(crate) fn date_into<'py>(
+    _rc: &mut Rctx<'py>,
+    input: &Bound<'py, PyAny>,
+    args: &[Bound<'py, PyAny>],
+    _ae: Option<bool>,
+    escape: bool,
+    out: &mut String,
+) -> PyResult<bool> {
+    let py = input.py();
+    if none_or_empty(input)? {
+        return Ok(true);
+    }
+    let arg = args
+        .first()
+        .cloned()
+        .unwrap_or_else(|| py.None().into_bound(py));
+    if let Some(fmt) = resolve_format(py, &arg, "DATE_FORMAT")? {
+        if let Some(s) = format_exact(py, input, &fmt)? {
+            if escape {
+                crate::render::value::escape_html_into(&s, out);
+            } else {
+                out.push_str(&s);
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Terminal-render fast path for `{{ d|time:... }}`.
+pub(crate) fn time_into<'py>(
+    _rc: &mut Rctx<'py>,
+    input: &Bound<'py, PyAny>,
+    args: &[Bound<'py, PyAny>],
+    _ae: Option<bool>,
+    escape: bool,
+    out: &mut String,
+) -> PyResult<bool> {
+    let py = input.py();
+    if none_or_empty(input)? {
+        return Ok(true);
+    }
+    let arg = args
+        .first()
+        .cloned()
+        .unwrap_or_else(|| py.None().into_bound(py));
+    if let Some(fmt) = resolve_format(py, &arg, "TIME_FORMAT")? {
+        if let Some(s) = try_native(py, input, &fmt, false)? {
+            if escape {
+                crate::render::value::escape_html_into(&s, out);
+            } else {
+                out.push_str(&s);
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// `date(value, arg=None)`: `formats.date_format` → builtin `format`
 /// (`django.utils.dateformat.format`) → `""`.
 pub(crate) fn date<'py>(

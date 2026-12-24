@@ -19,6 +19,31 @@ fn py_intcomma(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
     .bind(py))
 }
 
+/// Terminal-render fast path for `{{ n|intcomma }}`.
+pub(crate) fn intcomma_into<'py>(
+    _rc: &mut Rctx<'py>,
+    input: &Bound<'py, PyAny>,
+    args: &[Bound<'py, PyAny>],
+    _ae: Option<bool>,
+    escape: bool,
+    out: &mut String,
+) -> PyResult<bool> {
+    let py = input.py();
+    if args.is_empty() && input.is_exact_instance_of::<PyInt>() {
+        if let Ok(n) = input.extract::<i64>() {
+            if let Some(s) = native_intcomma(py, n)? {
+                if escape {
+                    crate::render::value::escape_html_into(&s, out);
+                } else {
+                    out.push_str(&s);
+                }
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// `intcomma(value)` for an exact `int` that fits `i64` (5.2: `int(value)`,
 /// 6.1: `Decimal(value)`; both reach `number_format(..., use_l10n=True,
 /// force_grouping=True)` with `str_number == str(value)`): the locale's

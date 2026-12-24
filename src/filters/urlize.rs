@@ -707,6 +707,71 @@ fn urlize_common<'py>(
     mark_safe_bound(&out)
 }
 
+fn urlize_common_into<'py>(
+    s: Bound<'py, PyString>,
+    limit_obj: Option<Bound<'py, PyAny>>,
+    ae: Option<bool>,
+    out: &mut String,
+) -> PyResult<bool> {
+    let py = s.py();
+    let autoescape = ae.unwrap_or(true);
+    let st = state(py)?;
+    let limit = match &limit_obj {
+        None => Some(None),
+        Some(l) => l.extract::<i64>().ok().map(Some),
+    };
+    if let (Some(branch), Some(limit), Ok(text)) = (st.branch, limit, s.to_str()) {
+        if pristine(py, st)? {
+            let assume_https = match branch {
+                Branch::V61 => super::setting(py, "URLIZE_ASSUME_HTTPS")
+                    .and_then(|v| v.is_truthy().ok()),
+                Branch::V52 => None,
+            };
+            let o = Opts {
+                branch,
+                limit,
+                nofollow: true,
+                autoescape,
+                safe_input: is_safe_data(&s)?,
+                max_url_length: st.max_url_length,
+                assume_https,
+            };
+            let none = py.None().into_bound(py);
+            let res = urlize_native(py, st, text, &o, limit_obj.as_ref().unwrap_or(&none))?;
+            out.push_str(&res);
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Terminal-render fast path for `{{ s|urlize }}` (always `mark_safe`).
+pub(crate) fn urlize_into<'py>(
+    _rc: &mut Rctx<'py>,
+    input: &Bound<'py, PyAny>,
+    _args: &[Bound<'py, PyAny>],
+    ae: Option<bool>,
+    _escape: bool,
+    out: &mut String,
+) -> PyResult<bool> {
+    urlize_common_into(input.str()?, None, ae, out)
+}
+
+/// Terminal-render fast path for `{{ s|urlizetrunc:N }}` (always `mark_safe`).
+pub(crate) fn urlizetrunc_into<'py>(
+    _rc: &mut Rctx<'py>,
+    input: &Bound<'py, PyAny>,
+    args: &[Bound<'py, PyAny>],
+    ae: Option<bool>,
+    _escape: bool,
+    out: &mut String,
+) -> PyResult<bool> {
+    let py = input.py();
+    let s = input.str()?;
+    let limit = helpers(py)?.int_builtin.bind(py).call1((&args[0],))?;
+    urlize_common_into(s, Some(limit), ae, out)
+}
+
 /// `urlize`: `mark_safe(_urlize(value, nofollow=True, autoescape=ae))`.
 pub(crate) fn urlize<'py>(
     _rc: &mut Rctx<'py>,

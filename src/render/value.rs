@@ -19,7 +19,7 @@ use pyo3::types::{
     PyTzInfoAccess,
 };
 
-use crate::filters::NativeFn;
+use crate::filters::{NativeFn, NativeIntoFn};
 use crate::render::context::Rctx;
 use crate::varparse::{FilterArg, Keys, PyConst, VarPart};
 
@@ -897,6 +897,8 @@ pub struct PyFilterEntry {
     pub is_safe: bool,
     /// Native implementation replacing `func` for stock built-ins.
     pub native: Option<NativeFn>,
+    /// Optional terminal-render fast path writing straight into `out`.
+    pub native_into: Option<NativeIntoFn>,
     /// True iff the registered function is `stringfilter`-wrapped.
     pub string_coerced: bool,
 }
@@ -922,6 +924,7 @@ pub struct BoundFilter {
     pub expects_localtime: bool,
     pub is_safe: bool,
     pub native: Option<NativeFn>,
+    pub native_into: Option<NativeIntoFn>,
     /// True iff the Python function is `stringfilter`-wrapped (detected via
     /// `functools.wraps`-set `__wrapped__`); such filters' inner `mark_safe`
     /// layer checks the COERCED input.
@@ -1076,6 +1079,97 @@ fn vdx_outcome<'py>(
     }
     Ok(None)
 }
+/// Outcome of resolving `fe`'s base variable before applying filters.
+enum BaseVal<'py> {
+    /// Normal value: filters apply.
+    Value(Bound<'py, PyAny>),
+    /// Truthy `string_if_invalid` early return: skip ALL filters.
+    Invalid(Bound<'py, PyAny>),
+}
+
+fn resolve_base<'py>(
+    rctx: &mut Rctx<'py>,
+    fe: &crate::varparse::FilterExpression,
+    ignore_failures: bool,
+) -> PyResult<BaseVal<'py>> {
+    let py = rctx.py();
+    if !fe.is_var {
+        let v = match &fe.var {
+            VarPart::Const(c) => const_resolve(py, c)?,
+            other => variable_resolve(rctx, other)?,
+        };
+        return Ok(BaseVal::Value(v));
+    }
+    if let Some((bit, key)) = plain_ident_bit(py, &fe.var) {
+        let fast = root_fast_lookup(rctx, &key).or_else(|e| {
+            if e.value(py)
+                .getattr("silent_variable_failure")
+                .is_ok_and(|x| x.is_truthy().unwrap_or(false))
+            {
+                rctx.engine.getattr("string_if_invalid").map(Some)
+            } else {
+                Err(e)
+            }
+        })?;
+        return match fast {
+            Some(v) => Ok(BaseVal::Value(v)),
+            None if ignore_failures => Ok(BaseVal::Value(py.None().into_bound(py))),
+            None => {
+                let string_if_invalid = rctx.engine.getattr("string_if_invalid")?;
+                if string_if_invalid.is_truthy()? {
+                    let sii = py_str(&string_if_invalid)?;
+                    if sii.contains("%s") {
+                        let fmt = PyString::new(py, &sii);
+                        return fmt
+                            .call_method1("__mod__", (PyString::new(py, bit),))
+                            .map(BaseVal::Invalid);
+                    }
+                    return Ok(BaseVal::Invalid(string_if_invalid));
+                }
+                Ok(BaseVal::Value(string_if_invalid))
+            }
+        };
+    }
+    let step = match &fe.var {
+        VarPart::Lookup {
+            lookups,
+            translate: false,
+            keys,
+            ..
+        } => resolve_lookup(rctx, lookups, keys),
+        other => variable_resolve(rctx, other).map_err(Miss::Raise),
+    };
+    match step {
+        Ok(v) => Ok(BaseVal::Value(v)),
+        Err(Miss::NotFound { .. }) if ignore_failures => {
+            Ok(BaseVal::Value(py.None().into_bound(py)))
+        }
+        Err(Miss::NotFound { .. }) => match vdx_outcome(rctx, fe)? {
+            Some(v) => Ok(BaseVal::Invalid(v)),
+            None => rctx
+                .engine
+                .getattr("string_if_invalid")
+                .map(BaseVal::Value),
+        },
+        Err(Miss::Raise(e)) => {
+            if !is_var_does_not_exist(py, &e) {
+                return Err(e);
+            }
+            if ignore_failures {
+                Ok(BaseVal::Value(py.None().into_bound(py)))
+            } else {
+                match vdx_outcome(rctx, fe)? {
+                    Some(v) => Ok(BaseVal::Invalid(v)),
+                    None => rctx
+                        .engine
+                        .getattr("string_if_invalid")
+                        .map(BaseVal::Value),
+                }
+            }
+        }
+    }
+}
+
 /// Port of `FilterExpression.resolve(context, ignore_failures)`.
 /// `ignore_failures=true`: a var-lookup `VDX` yields `None` (`string_if_invalid`
 /// skipped) and filters still apply; non-var VDX propagates.
@@ -1085,91 +1179,10 @@ pub(crate) fn filter_expression_resolve_ignoring<'py>(
     filters: &[BoundFilter],
     ignore_failures: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let py = rctx.py();
-    let mut obj: Bound<'py, PyAny> = if fe.is_var {
-        // Plain `{{ ident }}` variables: run the root tier-1/tier-2 walk
-        // directly. A leading-letter ASCII identifier can never parse as
-        // `int()` in tier 3, so a tier-2 miss is a provable lookup miss —
-        // no `VariableDoesNotExist` has to be constructed, raised and
-        // caught. Misses mirror the VDX catch below (`None` under
-        // `ignore_failures`, else `string_if_invalid`; truthy `%s`
-        // formats skip filters, exactly as stock).
-        if let Some((bit, key)) = plain_ident_bit(py, &fe.var) {
-            // Stock's catch-all around the lookup loop maps any error with
-            // `silent_variable_failure` to `string_if_invalid` (filters
-            // still apply to it); same here, without the VDX path.
-            let fast = root_fast_lookup(rctx, &key).or_else(|e| {
-                if e.value(py)
-                    .getattr("silent_variable_failure")
-                    .is_ok_and(|x| x.is_truthy().unwrap_or(false))
-                {
-                    rctx.engine.getattr("string_if_invalid").map(Some)
-                } else {
-                    Err(e)
-                }
-            })?;
-            match fast {
-                Some(v) => v,
-                None if ignore_failures => py.None().into_bound(py),
-                None => {
-                    let string_if_invalid = rctx.engine.getattr("string_if_invalid")?;
-                    if string_if_invalid.is_truthy()? {
-                        let sii = py_str(&string_if_invalid)?;
-                        if sii.contains("%s") {
-                            let fmt = PyString::new(py, &sii);
-                            return fmt.call_method1("__mod__", (PyString::new(py, bit),));
-                        }
-                        return Ok(string_if_invalid);
-                    }
-                    string_if_invalid
-                }
-            }
-        } else {
-            // Dotted / subscripted lookups: a provable lookup miss travels
-            // as a Rust sentinel (no `VariableDoesNotExist` object built,
-            // no `%r` of the miss target) and maps straight to the
-            // `string_if_invalid` outcome. Errors raised by user code keep
-            // the stock path: stock's catch-all re-raises them from
-            // `Variable.resolve` into `FilterExpression.resolve`, where a
-            // VDX is caught here and anything else escapes.
-            let step = match &fe.var {
-                VarPart::Lookup {
-                    lookups,
-                    translate: false,
-                    keys,
-                    ..
-                } => resolve_lookup(rctx, lookups, keys),
-                other => variable_resolve(rctx, other).map_err(Miss::Raise),
-            };
-            match step {
-                Ok(v) => v,
-                Err(Miss::NotFound { .. }) if ignore_failures => py.None().into_bound(py),
-                Err(Miss::NotFound { .. }) => match vdx_outcome(rctx, fe)? {
-                    Some(v) => return Ok(v),
-                    None => rctx.engine.getattr("string_if_invalid")?,
-                },
-                Err(Miss::Raise(e)) => {
-                    if !is_var_does_not_exist(py, &e) {
-                        return Err(e);
-                    }
-                    if ignore_failures {
-                        py.None().into_bound(py)
-                    } else {
-                        match vdx_outcome(rctx, fe)? {
-                            Some(v) => return Ok(v),
-                            None => rctx.engine.getattr("string_if_invalid")?,
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        match &fe.var {
-            VarPart::Const(c) => const_resolve(py, c)?,
-            other => variable_resolve(rctx, other)?,
-        }
+    let mut obj = match resolve_base(rctx, fe, ignore_failures)? {
+        BaseVal::Value(v) => v,
+        BaseVal::Invalid(v) => return Ok(v),
     };
-
     for bf in filters {
         obj = apply_filter(rctx, bf, obj)?;
     }
@@ -1183,6 +1196,90 @@ pub(crate) fn filter_expression_resolve<'py>(
     filters: &[BoundFilter],
 ) -> PyResult<Bound<'py, PyAny>> {
     filter_expression_resolve_ignoring(rctx, fe, filters, false)
+}
+
+/// Resolve `fe` + `filters` and render directly into `out`, using the final
+/// filter's `native_into` fast path when available to skip intermediate
+/// `PyString`/`SafeString` allocations.
+pub(crate) fn filter_expression_render_into<'py>(
+    rctx: &mut Rctx<'py>,
+    fe: &crate::varparse::FilterExpression,
+    filters: &[BoundFilter],
+    out: &mut String,
+) -> PyResult<()> {
+    let Some((last, init)) = filters.split_last() else {
+        let obj = filter_expression_resolve(rctx, fe, filters)?;
+        return render_value_in_context_into(rctx, &obj, out);
+    };
+    let Some(nf_into) = last.native_into else {
+        let obj = filter_expression_resolve(rctx, fe, filters)?;
+        return render_value_in_context_into(rctx, &obj, out);
+    };
+    let mut obj = match resolve_base(rctx, fe, false)? {
+        BaseVal::Value(v) => v,
+        BaseVal::Invalid(v) => return render_value_in_context_into(rctx, &v, out),
+    };
+    for bf in init {
+        obj = apply_filter(rctx, bf, obj)?;
+    }
+    let one: [Bound<'py, PyAny>; 1];
+    let two: [Bound<'py, PyAny>; 2];
+    let many: Vec<Bound<'py, PyAny>>;
+    let arg_vals: &[Bound<'py, PyAny>] = match last.args.as_slice() {
+        [] => &[],
+        [a0] => {
+            one = [filter_arg_value(rctx, a0)?];
+            &one
+        }
+        [a0, a1] => {
+            two = [filter_arg_value(rctx, a0)?, filter_arg_value(rctx, a1)?];
+            &two
+        }
+        args => {
+            let mut v = Vec::with_capacity(args.len());
+            for arg in args {
+                v.push(filter_arg_value(rctx, arg)?);
+            }
+            many = v;
+            &many
+        }
+    };
+    let obj = if last.expects_localtime {
+        template_localtime(rctx, obj)?
+    } else {
+        obj
+    };
+    let input_was_safe = last.is_safe && is_safe_data(&obj)?;
+    let coerced_safe = last.is_safe
+        && last.string_coerced
+        && !input_was_safe
+        && !(obj.is_exact_instance_of::<PyString>()
+            || obj.is_exact_instance_of::<PyInt>()
+            || obj.is_exact_instance_of::<PyFloat>()
+            || obj.is_exact_instance_of::<PyBool>()
+            || obj.is_none())
+        && is_safe_data(obj.str()?.as_any())?;
+    let ae = if last.needs_autoescape {
+        Some(rctx.autoescape()?)
+    } else {
+        None
+    };
+    let escape = rctx.autoescape()? && !(input_was_safe || coerced_safe);
+    if nf_into(rctx, &obj, arg_vals, ae, escape, out)? {
+        return Ok(());
+    }
+    // Fallback to the normal native filter + render_value_in_context_into.
+    let mut new_obj = match last.native {
+        Some(nf) => nf(rctx, &obj, arg_vals, ae)?,
+        None => {
+            let v = apply_filter(rctx, last, obj)?;
+            return render_value_in_context_into(rctx, &v, out);
+        }
+    };
+    if coerced_safe || input_was_safe {
+        new_obj = mark_safe_bound(&new_obj)?;
+    }
+    render_value_in_context_into(rctx, &new_obj, out)
 }
 
 fn var_part_text(part: &VarPart) -> String {

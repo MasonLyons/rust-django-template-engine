@@ -138,6 +138,106 @@ pub(crate) fn slice_filter<'py>(
     }
 }
 
+/// Terminal-render fast path for `{{ items|join:sep }}`: writes directly into
+/// `out` (always `mark_safe` in Django) without allocating an intermediate
+/// `String`, `PyString`, or `SafeString`.
+pub(crate) fn join_into<'py>(
+    rc: &mut Rctx<'py>,
+    input: &Bound<'py, PyAny>,
+    args: &[Bound<'py, PyAny>],
+    ae: Option<bool>,
+    _escape: bool,
+    out: &mut String,
+) -> PyResult<bool> {
+    let py = input.py();
+    let autoescape = ae.unwrap_or(true);
+    let arg = &args[0];
+    let str_arg = arg.is_exact_instance_of::<PyString>()
+        || std::ptr::eq(arg.get_type().as_ptr().cast(), rc.safe_string_ptr);
+    if !(autoescape && str_arg) {
+        return Ok(false);
+    }
+    let h = helpers(py)?;
+    let safe_string = h.safe_string.bind(py);
+    let ce = h.conditional_escape.bind(py);
+    let sep = conditional_escape_str(arg)?;
+    let start = out.len();
+    let mut first = true;
+    let mut bad = false;
+    let mut push_item = |v: Bound<'py, PyAny>| -> PyResult<()> {
+        if !first {
+            out.push_str(&sep);
+        }
+        first = false;
+        if v.get_type().is(safe_string) {
+            out.push_str(&v.cast::<PyString>()?.to_cow()?);
+        } else if let Ok(s) = v.cast_exact::<PyString>() {
+            let rs = s.to_cow()?;
+            escape_html_into(&rs, out);
+        } else if let Ok(i) = v.cast_exact::<PyInt>() {
+            if let Ok(n) = i.extract::<i64>() {
+                crate::nodes::push_i64(out, n);
+            } else {
+                out.push_str(&i.str()?.to_cow()?);
+            }
+        } else {
+            let e = ce.call1((v,))?;
+            match e.cast::<PyString>() {
+                Ok(s) => out.push_str(&s.to_cow()?),
+                Err(_) => bad = true,
+            }
+        }
+        Ok(())
+    };
+    let iter_res: PyResult<()> = if let Ok(list) = input.cast_exact::<PyList>() {
+        (|| {
+            for i in 0..list.len() {
+                push_item(list.get_item(i)?)?;
+            }
+            Ok(())
+        })()
+    } else if let Ok(tup) = input.cast_exact::<PyTuple>() {
+        (|| {
+            for i in 0..tup.len() {
+                push_item(tup.get_item(i)?)?;
+            }
+            Ok(())
+        })()
+    } else {
+        match input.try_iter() {
+            Ok(it) => (|| {
+                for item in it {
+                    push_item(item?)?;
+                }
+                Ok(())
+            })(),
+            Err(e) if is_te(py, &e) => {
+                out.truncate(start);
+                return Ok(false);
+            }
+            Err(e) => {
+                out.truncate(start);
+                return Err(e);
+            }
+        }
+    };
+    match iter_res {
+        Ok(()) if !bad => Ok(true),
+        Ok(()) => {
+            out.truncate(start);
+            Ok(false)
+        }
+        Err(e) if is_te(py, &e) => {
+            out.truncate(start);
+            Ok(false)
+        }
+        Err(e) => {
+            out.truncate(start);
+            Err(e)
+        }
+    }
+}
+
 /// `join`: under autoescape
 /// `conditional_escape(arg).join([conditional_escape(v) …])`, else
 /// `arg.join(value)`; `TypeError` → value; success is always `mark_safe`.

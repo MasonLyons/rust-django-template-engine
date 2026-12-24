@@ -870,6 +870,7 @@ impl<'a> Parser<'a> {
                 expects_localtime: entry.expects_localtime,
                 is_safe: entry.is_safe,
                 native: entry.native,
+                native_into: entry.native_into,
                 string_coerced: entry.string_coerced,
                 args: spec.args.clone(),
             });
@@ -1139,6 +1140,7 @@ impl<'a> Parser<'a> {
                 }
                 let meta = bridge::filter_meta(py, &f, self.ver)?;
                 let native = crate::filters::native_for(py, &f, name)?;
+                let native_into = crate::filters::native_into_for(py, &f, name)?;
                 self.local_filters.insert(
                     name.to_owned(),
                     PyFilterEntry {
@@ -1147,6 +1149,7 @@ impl<'a> Parser<'a> {
                         expects_localtime: meta.expects_localtime,
                         is_safe: meta.is_safe,
                         native,
+                        native_into,
                         string_coerced: meta.string_coerced,
                         func: f.unbind(),
                     },

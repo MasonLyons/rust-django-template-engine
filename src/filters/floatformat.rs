@@ -502,6 +502,66 @@ fn fast<'py>(
     }
 }
 
+/// Terminal-render fast path for `{{ x|floatformat:... }}`: appends the
+/// formatted number directly into `out` (always `mark_safe` in Django)
+/// without allocating a Python `PyString` or `SafeString`.
+pub(crate) fn floatformat_into<'py>(
+    rc: &mut Rctx<'py>,
+    input: &Bound<'py, PyAny>,
+    args: &[Bound<'py, PyAny>],
+    _ae: Option<bool>,
+    _escape: bool,
+    out: &mut String,
+) -> PyResult<bool> {
+    let py = rc.py();
+    let Some((p, force_grouping, use_l10n)) = parse_arg(args) else {
+        return Ok(false);
+    };
+    let owned_str: Bound<'py, PyString>;
+    let text: &str = if input.is_exact_instance_of::<PyString>()
+        || std::ptr::eq(input.get_type().as_ptr().cast(), rc.safe_string_ptr)
+    {
+        let Ok(s) = input.cast::<PyString>()?.to_str() else {
+            return Ok(false);
+        };
+        if s.is_empty() {
+            return Ok(true);
+        }
+        s
+    } else if input.is_exact_instance_of::<PyInt>()
+        || input.is_exact_instance_of::<PyFloat>()
+        || input.get_type().is(ff(py)?.decimal.bind(py))
+    {
+        owned_str = input.str()?;
+        let Ok(t) = owned_str.to_str() else {
+            return Ok(false);
+        };
+        t
+    } else {
+        return Ok(false);
+    };
+    let Some(d) = parse_decimal(text) else {
+        return Ok(false);
+    };
+    if len_i64(d.coef_len) + d.exp.abs() > 200 {
+        return Ok(false);
+    }
+    let frac_zero = fraction_is_zero(&d);
+    let formatted = if frac_zero && p <= 0 {
+        number_format(rc, &int_string(&d), 0, use_l10n, force_grouping)?
+    } else {
+        let places = to_usize(p.abs());
+        number_format(rc, &rounded_number(&d, places), places, use_l10n, force_grouping)?
+    };
+    match formatted {
+        Some(s) => {
+            out.push_str(&s);
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
 /// `floatformat(text, arg=-1)`.
 pub(crate) fn floatformat<'py>(
     rc: &mut Rctx<'py>,

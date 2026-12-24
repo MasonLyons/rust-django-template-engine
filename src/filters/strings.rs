@@ -29,6 +29,181 @@ pub(crate) fn addslashes<'py>(
         .call_method1("replace", ("'", "\\'"))
 }
 
+/// Terminal-render fast path for `{{ x|capfirst }}`.
+pub(crate) fn capfirst_into<'py>(
+    _rc: &mut Rctx<'py>,
+    input: &Bound<'py, PyAny>,
+    _args: &[Bound<'py, PyAny>],
+    _ae: Option<bool>,
+    escape: bool,
+    out: &mut String,
+) -> PyResult<bool> {
+    // Exact `int` (not bool): `str(int)` starts with a digit or '-', so
+    // `capfirst` is the identity and has no HTML specials.
+    if let Ok(i) = input.cast_exact::<pyo3::types::PyInt>() {
+        if let Ok(n) = i.extract::<i64>() {
+            crate::nodes::push_i64(out, n);
+            return Ok(true);
+        }
+    }
+    let s = input.str()?;
+    let Ok(st) = s.to_str() else {
+        return Ok(false);
+    };
+    if st.is_empty() {
+        return Ok(true);
+    }
+    let b = st.as_bytes()[0];
+    if b < 128 {
+        if !b.is_ascii_lowercase() {
+            if escape {
+                crate::render::value::escape_html_into(st, out);
+            } else {
+                out.push_str(st);
+            }
+            return Ok(true);
+        }
+        out.push(b.to_ascii_uppercase() as char);
+        if escape {
+            crate::render::value::escape_html_into(&st[1..], out);
+        } else {
+            out.push_str(&st[1..]);
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Terminal-render fast path for `{{ x|upper }}` (ASCII fast path).
+pub(crate) fn upper_into<'py>(
+    _rc: &mut Rctx<'py>,
+    input: &Bound<'py, PyAny>,
+    _args: &[Bound<'py, PyAny>],
+    _ae: Option<bool>,
+    escape: bool,
+    out: &mut String,
+) -> PyResult<bool> {
+    let s = input.str()?;
+    if s.is_exact_instance_of::<PyString>() {
+        if let Ok(st) = s.to_str() {
+            if st.is_ascii() {
+                if !st.bytes().any(|b| b.is_ascii_lowercase()) {
+                    if escape {
+                        crate::render::value::escape_html_into(st, out);
+                    } else {
+                        out.push_str(st);
+                    }
+                    return Ok(true);
+                }
+                let up = st.to_ascii_uppercase();
+                if escape {
+                    crate::render::value::escape_html_into(&up, out);
+                } else {
+                    out.push_str(&up);
+                }
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Terminal-render fast path for `{{ x|lower }}` (ASCII fast path).
+pub(crate) fn lower_into<'py>(
+    _rc: &mut Rctx<'py>,
+    input: &Bound<'py, PyAny>,
+    _args: &[Bound<'py, PyAny>],
+    _ae: Option<bool>,
+    escape: bool,
+    out: &mut String,
+) -> PyResult<bool> {
+    let s = input.str()?;
+    if s.is_exact_instance_of::<PyString>() {
+        if let Ok(st) = s.to_str() {
+            if st.is_ascii() {
+                if !st.bytes().any(|b| b.is_ascii_uppercase()) {
+                    if escape {
+                        crate::render::value::escape_html_into(st, out);
+                    } else {
+                        out.push_str(st);
+                    }
+                    return Ok(true);
+                }
+                let lo = st.to_ascii_lowercase();
+                if escape {
+                    crate::render::value::escape_html_into(&lo, out);
+                } else {
+                    out.push_str(&lo);
+                }
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Terminal-render fast path for `{{ x|truncatewords:N }}`.
+pub(crate) fn truncatewords_into<'py>(
+    rc: &mut Rctx<'py>,
+    input: &Bound<'py, PyAny>,
+    args: &[Bound<'py, PyAny>],
+    _ae: Option<bool>,
+    escape: bool,
+    out: &mut String,
+) -> PyResult<bool> {
+    let py = input.py();
+    let is_plain = input.is_exact_instance_of::<PyString>()
+        || std::ptr::eq(input.get_type().as_ptr().cast(), rc.safe_string_ptr);
+    if !is_plain {
+        return Ok(false);
+    }
+    let length = match int_of(py, &args[0]) {
+        Ok(v) => v,
+        Err(e) if is_err::<pyo3::exceptions::PyValueError>(py, &e) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let Ok(length_i) = length.extract::<i64>() else {
+        return Ok(false);
+    };
+    if length_i <= 0 {
+        return Ok(true);
+    }
+    let Ok(raw) = input.cast::<PyString>()?.to_str() else {
+        return Ok(false);
+    };
+    let limit = usize::try_from(length_i).unwrap_or(usize::MAX);
+    let mut words = raw
+        .split(crate::tags::simple::py_ws)
+        .filter(|w| !w.is_empty());
+    let mut buf = String::with_capacity(raw.len().min(256));
+    let mut count = 0usize;
+    let mut truncated = false;
+    while let Some(w) = words.next() {
+        if count == limit {
+            truncated = true;
+            break;
+        }
+        if count > 0 {
+            buf.push(' ');
+        }
+        buf.push_str(w);
+        count += 1;
+    }
+    if truncated {
+        let final_s = add_truncation_text(&buf, " …");
+        if escape {
+            crate::render::value::escape_html_into(&final_s, out);
+        } else {
+            out.push_str(&final_s);
+        }
+    } else if escape {
+        crate::render::value::escape_html_into(&buf, out);
+    } else {
+        out.push_str(&buf);
+    }
+    Ok(true)
+}
+
 /// `capfirst`: `value and value[0].upper() + value[1:]`
 pub(crate) fn capfirst<'py>(
     _rc: &mut Rctx<'py>,

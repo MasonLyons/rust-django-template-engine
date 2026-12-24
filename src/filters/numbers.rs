@@ -152,6 +152,32 @@ fn py_filesizeformat(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
     .bind(py))
 }
 
+/// Terminal-render fast path for `{{ n|filesizeformat }}`.
+pub(crate) fn filesizeformat_into<'py>(
+    rc: &mut Rctx<'py>,
+    input: &Bound<'py, PyAny>,
+    _args: &[Bound<'py, PyAny>],
+    _ae: Option<bool>,
+    escape: bool,
+    out: &mut String,
+) -> PyResult<bool> {
+    if input.is_exact_instance_of::<PyInt>() {
+        if let Ok(n) = input.extract::<i64>() {
+            if n.unsigned_abs() < 1 << 53 {
+                if let Some(s) = native_filesizeformat(rc, n)? {
+                    if escape {
+                        crate::render::value::escape_html_into(&s, out);
+                    } else {
+                        out.push_str(&s);
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// `filesizeformat(bytes_)` for an exact `int` below 2**53 in magnitude
 /// (so `bytes_ / KB` etc. are exact float divisions and `round(x, 1)` is
 /// integer arithmetic on the tenths). The unit templates go through
