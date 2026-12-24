@@ -226,13 +226,80 @@ struct Fields {
     iso: Option<String>,
 }
 
-/// `value.isoformat()` when `fmt` may use the `c` specifier.
-fn iso_for(value: &Bound<'_, PyAny>, fmt: &str) -> PyResult<Option<String>> {
-    use pyo3::types::PyTzInfoAccess;
-    use std::fmt::Write as _;
-    if !fmt.contains('c') {
-        return Ok(None);
+#[inline]
+fn push_2d(out: &mut String, v: u32) {
+    let b = [b'0' + ((v / 10) % 10) as u8, b'0' + (v % 10) as u8];
+    // SAFETY: ASCII digits are valid UTF-8.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&b) });
+}
+
+#[inline]
+fn push_4d(out: &mut String, v: i32) {
+    if (0..=9999).contains(&v) {
+        let u = v as u32;
+        let b = [
+            b'0' + (u / 1000) as u8,
+            b'0' + ((u / 100) % 10) as u8,
+            b'0' + ((u / 10) % 10) as u8,
+            b'0' + (u % 10) as u8,
+        ];
+        // SAFETY: ASCII digits are valid UTF-8.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(&b) });
+    } else {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{v:04}");
     }
+}
+
+#[inline]
+fn push_6d(out: &mut String, v: u32) {
+    let b = [
+        b'0' + ((v / 100_000) % 10) as u8,
+        b'0' + ((v / 10_000) % 10) as u8,
+        b'0' + ((v / 1_000) % 10) as u8,
+        b'0' + ((v / 100) % 10) as u8,
+        b'0' + ((v / 10) % 10) as u8,
+        b'0' + (v % 10) as u8,
+    ];
+    // SAFETY: ASCII digits are valid UTF-8.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&b) });
+}
+
+#[inline]
+fn push_u32(out: &mut String, mut v: u32) {
+    if v < 10 {
+        out.push((b'0' + v as u8) as char);
+        return;
+    }
+    if v < 100 {
+        push_2d(out, v);
+        return;
+    }
+    let mut buf = [0u8; 10];
+    let mut i = buf.len();
+    while v > 0 {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    // SAFETY: ASCII digits are valid UTF-8.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
+}
+
+#[inline]
+fn push_i32(out: &mut String, v: i32) {
+    if v >= 0 {
+        push_u32(out, v as u32);
+    } else {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{v}");
+    }
+}
+
+/// Write `value.isoformat()` directly into `out` for an exact `datetime`
+/// (or `tz.datetimeobject`) or `date`.
+fn push_iso_into(value: &Bound<'_, PyAny>, out: &mut String) -> PyResult<()> {
+    use pyo3::types::PyTzInfoAccess;
     let py = value.py();
     if super::is_stock_datetime(value) {
         if let Ok(dt) = value.cast::<PyDateTime>() {
@@ -243,31 +310,54 @@ fn iso_for(value: &Bound<'_, PyAny>, fmt: &str) -> PyResult<Option<String>> {
                 Some(_) => None,
             };
             if let Some(suf) = suffix {
-                let mut s = String::with_capacity(32);
-                let _ = write!(
-                    s,
-                    "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-                    dt.get_year(),
-                    dt.get_month(),
-                    dt.get_day(),
-                    dt.get_hour(),
-                    dt.get_minute(),
-                    dt.get_second(),
-                );
+                push_4d(out, dt.get_year());
+                out.push('-');
+                push_2d(out, u32::from(dt.get_month()));
+                out.push('-');
+                push_2d(out, u32::from(dt.get_day()));
+                out.push('T');
+                push_2d(out, u32::from(dt.get_hour()));
+                out.push(':');
+                push_2d(out, u32::from(dt.get_minute()));
+                out.push(':');
+                push_2d(out, u32::from(dt.get_second()));
                 let us = dt.get_microsecond();
                 if us != 0 {
-                    let _ = write!(s, ".{us:06}");
+                    out.push('.');
+                    push_6d(out, us);
                 }
-                s.push_str(suf);
-                return Ok(Some(s));
+                out.push_str(suf);
+                return Ok(());
             }
         }
+    } else if value.get_type().as_ptr() == py.get_type::<PyDate>().as_ptr() {
+        let d = value.cast::<PyDate>()?;
+        push_4d(out, d.get_year());
+        out.push('-');
+        push_2d(out, u32::from(d.get_month()));
+        out.push('-');
+        push_2d(out, u32::from(d.get_day()));
+        return Ok(());
     }
-    Ok(Some(
-        value
-            .call_method0(pyo3::intern!(py, "isoformat"))?
-            .extract()?,
-    ))
+    let iso_obj = value.call_method0(pyo3::intern!(py, "isoformat"))?;
+    if let Ok(s) = iso_obj.cast_exact::<PyString>() {
+        if let Ok(t) = s.to_str() {
+            out.push_str(t);
+            return Ok(());
+        }
+    }
+    out.push_str(&iso_obj.extract::<String>()?);
+    Ok(())
+}
+
+/// `value.isoformat()` when `fmt` may use the `c` specifier.
+fn iso_for(value: &Bound<'_, PyAny>, fmt: &str) -> PyResult<Option<String>> {
+    if !fmt.contains('c') {
+        return Ok(None);
+    }
+    let mut s = String::with_capacity(32);
+    push_iso_into(value, &mut s)?;
+    Ok(Some(s))
 }
 
 /// Resolve a lazy gettext table into owned strings: `tbl[k]` `str()` for
@@ -411,71 +501,62 @@ fn unescape(s: String) -> String {
     out
 }
 
-fn render_program(items: &[Piece], f: &Fields) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
+fn str_needs_escape(s: &str) -> bool {
+    s.bytes()
+        .any(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''))
+}
+
+fn program_needs_escape(items: &[Piece]) -> bool {
+    items.iter().any(|p| match p {
+        Piece::Lit(s) => str_needs_escape(s),
+        Piece::AmPm(a) | Piece::AmPmCap(a) => a.iter().any(|s| str_needs_escape(s)),
+        Piece::Pm(a) => a.iter().any(|s| str_needs_escape(s)),
+        Piece::DayAbbr(a) | Piece::DayLong(a) => a.iter().any(|s| str_needs_escape(s)),
+        Piece::MonthFull(a)
+        | Piece::Month3(a)
+        | Piece::Month3Title(a)
+        | Piece::MonthAlt(a)
+        | Piece::MonthAp(a) => a.iter().any(|s| str_needs_escape(s)),
+        Piece::Iso => true, // conservative if custom tzname ever appears
+        _ => false,
+    })
+}
+
+fn render_program_into(items: &[Piece], f: &Fields, out: &mut String) {
     for p in items {
         match p {
             Piece::Lit(s) => out.push_str(s),
-            Piece::Year => {
-                let _ = write!(out, "{:04}", f.y);
-            }
-            Piece::Year2 => {
-                let _ = write!(out, "{:02}", f.y.rem_euclid(100));
-            }
+            Piece::Year => push_4d(out, f.y),
+            Piece::Year2 => push_2d(out, f.y.rem_euclid(100) as u32),
             Piece::IsoYear => {
                 let (y, _) = iso_year_week(f.y, f.m, f.d);
-                let _ = write!(out, "{y}");
+                push_i32(out, y);
             }
-            Piece::Month02 => {
-                let _ = write!(out, "{:02}", f.m);
-            }
-            Piece::Month => {
-                let _ = write!(out, "{}", f.m);
-            }
-            Piece::Day02 => {
-                let _ = write!(out, "{:02}", f.d);
-            }
-            Piece::Day => {
-                let _ = write!(out, "{}", f.d);
-            }
-            Piece::Hour24_02 => {
-                let _ = write!(out, "{:02}", f.h);
-            }
-            Piece::Hour24 => {
-                let _ = write!(out, "{}", f.h);
-            }
+            Piece::Month02 => push_2d(out, f.m),
+            Piece::Month => push_u32(out, f.m),
+            Piece::Day02 => push_2d(out, f.d),
+            Piece::Day => push_u32(out, f.d),
+            Piece::Hour24_02 => push_2d(out, f.h),
+            Piece::Hour24 => push_u32(out, f.h),
             Piece::Hour12_02 => {
                 let h = f.h % 12;
-                let _ = write!(out, "{:02}", if h == 0 { 12 } else { h });
+                push_2d(out, if h == 0 { 12 } else { h });
             }
             Piece::Hour12 => {
                 let h = f.h % 12;
-                let _ = write!(out, "{}", if h == 0 { 12 } else { h });
+                push_u32(out, if h == 0 { 12 } else { h });
             }
-            Piece::Minute02 => {
-                let _ = write!(out, "{:02}", f.mi);
-            }
-            Piece::Second02 => {
-                let _ = write!(out, "{:02}", f.s);
-            }
-            Piece::Micro06 => {
-                let _ = write!(out, "{:06}", f.us);
-            }
-            Piece::DayOfYear => {
-                let _ = write!(out, "{}", day_of_year(f.y, f.m, f.d));
-            }
-            Piece::WeekdaySun => {
-                let _ = write!(out, "{}", (f.wd + 1) % 7);
-            }
+            Piece::Minute02 => push_2d(out, f.mi),
+            Piece::Second02 => push_2d(out, f.s),
+            Piece::Micro06 => push_6d(out, f.us),
+            Piece::DayOfYear => push_u32(out, day_of_year(f.y, f.m, f.d)),
+            Piece::WeekdaySun => push_u32(out, (f.wd + 1) % 7),
             Piece::IsoWeek => {
                 let (_, w) = iso_year_week(f.y, f.m, f.d);
-                let _ = write!(out, "{w}");
+                push_u32(out, w);
             }
             Piece::LeapYear => out.push_str(if is_leap(f.y) { "True" } else { "False" }),
-            Piece::DaysInMonth => {
-                let _ = write!(out, "{}", days_in_month(f.y, f.m));
-            }
+            Piece::DaysInMonth => push_u32(out, days_in_month(f.y, f.m)),
             Piece::Ordinal => out.push_str(ordinal(f.d)),
             Piece::AmPm(s) | Piece::AmPmCap(s) => out.push_str(&s[usize::from(f.h > 11)]),
             Piece::Pm(s) => {
@@ -487,18 +568,24 @@ fn render_program(items: &[Piece], f: &Fields) -> String {
                 } else if f.mi == 0 && f.h == 12 {
                     out.push_str(&s[1]);
                 } else if f.mi != 0 {
-                    let _ = write!(out, "{hh}:{:02} {ampm}", f.mi);
+                    push_u32(out, hh);
+                    out.push(':');
+                    push_2d(out, f.mi);
+                    out.push(' ');
+                    out.push_str(ampm);
                 } else {
-                    let _ = write!(out, "{hh} {ampm}");
+                    push_u32(out, hh);
+                    out.push(' ');
+                    out.push_str(ampm);
                 }
             }
             Piece::TwelveHour => {
                 let h = f.h % 12;
                 let hh = if h == 0 { 12 } else { h };
+                push_u32(out, hh);
                 if f.mi != 0 {
-                    let _ = write!(out, "{hh}:{:02}", f.mi);
-                } else {
-                    let _ = write!(out, "{hh}");
+                    out.push(':');
+                    push_2d(out, f.mi);
                 }
             }
             Piece::Iso => out.push_str(f.iso.as_deref().unwrap_or_default()),
@@ -510,6 +597,11 @@ fn render_program(items: &[Piece], f: &Fields) -> String {
             | Piece::MonthAp(t) => out.push_str(&t[f.m as usize - 1]),
         }
     }
+}
+
+fn render_program(items: &[Piece], f: &Fields) -> String {
+    let mut out = String::with_capacity(32);
+    render_program_into(items, f, &mut out);
     out
 }
 
@@ -520,7 +612,7 @@ fn render_program(items: &[Piece], f: &Fields) -> String {
 struct Cache {
     lang: String,
     real: u8,
-    programs: HashMap<String, Vec<Piece>>,
+    programs: HashMap<String, (Vec<Piece>, bool)>,
 }
 
 thread_local! {
@@ -620,14 +712,20 @@ pub(crate) fn format_exact(
     run_program(py, fmt, &fields)
 }
 
-/// Render `fmt` against `fields` through the per-language program cache.
-fn run_program(py: Python<'_>, fmt: &str, fields: &Fields) -> PyResult<Option<String>> {
+/// Render `fmt` against `fields` directly into `out` through the
+/// per-language program cache (zero temporary `String` when no escaping is
+/// needed).
+fn run_program_into(
+    py: Python<'_>,
+    fmt: &str,
+    fields: &Fields,
+    escape: bool,
+    out: &mut String,
+) -> PyResult<bool> {
     let Some(state) = trans_state(py) else {
-        return Ok(None);
+        return Ok(false);
     };
     let (lang, real) = (state.lang, state.real);
-    // Cache hit fast path: rendering is pure Rust (no Python re-entry), so
-    // the borrow may be held.
     let hit = CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.real != real || c.lang != lang {
@@ -635,28 +733,138 @@ fn run_program(py: Python<'_>, fmt: &str, fields: &Fields) -> PyResult<Option<St
             c.lang.clone_from(&lang);
             c.programs.clear();
         }
-        c.programs.get(fmt).map(|items| render_program(items, fields))
+        if let Some((items, needs_esc)) = c.programs.get(fmt) {
+            if escape && *needs_esc {
+                let s = render_program(items, fields);
+                crate::render::value::escape_html_into(&s, out);
+            } else {
+                render_program_into(items, fields, out);
+            }
+            true
+        } else {
+            false
+        }
     });
-    if hit.is_some() {
-        return Ok(hit);
+    if hit {
+        return Ok(true);
     }
     let items = match compile_format(py, fmt) {
         Ok(Some(items)) => items,
-        Ok(None) => return Ok(None),
+        Ok(None) => return Ok(false),
         Err(e) => {
-            // Translation machinery failed mid-build (e.g. gettext not
-            // initialized); stock raises or handles it — propagate so the
-            // caller's fallback sees identical errors.
             e.restore(py);
-            return Ok(None);
+            return Ok(false);
         }
     };
-    let out = render_program(&items, fields);
+    let needs_esc = program_needs_escape(&items);
+    if escape && needs_esc {
+        let s = render_program(&items, fields);
+        crate::render::value::escape_html_into(&s, out);
+    } else {
+        render_program_into(&items, fields, out);
+    }
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        c.programs.insert(fmt.to_string(), items);
+        c.programs.insert(fmt.to_string(), (items, needs_esc));
     });
-    Ok(Some(out))
+    Ok(true)
+}
+
+/// Render `fmt` against `fields` through the per-language program cache.
+fn run_program(py: Python<'_>, fmt: &str, fields: &Fields) -> PyResult<Option<String>> {
+    let mut out = String::with_capacity(32);
+    if run_program_into(py, fmt, fields, false, &mut out)? {
+        Ok(Some(out))
+    } else {
+        Ok(None)
+    }
+}
+
+fn try_native_into(
+    py: Python<'_>,
+    value: &Bound<'_, PyAny>,
+    fmt: &str,
+    date_only_ok: bool,
+    escape: bool,
+    out: &mut String,
+) -> PyResult<bool> {
+    if !crate::filters::is_stock_datetime(value) {
+        return Ok(false);
+    }
+    if date_only_ok && fmt == "c" {
+        push_iso_into(value, out)?;
+        return Ok(true);
+    }
+    let dt = value.cast::<PyDateTime>()?;
+    if fmt.contains(FALLBACK_CHARS) {
+        return Ok(false);
+    }
+    if !date_only_ok && has_date_only_specifier(fmt) {
+        return Ok(true);
+    }
+    let fields = Fields {
+        y: dt.get_year(),
+        m: u32::from(dt.get_month()),
+        d: u32::from(dt.get_day()),
+        h: u32::from(dt.get_hour()),
+        mi: u32::from(dt.get_minute()),
+        s: u32::from(dt.get_second()),
+        us: dt.get_microsecond(),
+        wd: weekday_mon(dt.get_year(), u32::from(dt.get_month()), u32::from(dt.get_day())),
+        iso: iso_for(value, fmt)?,
+    };
+    run_program_into(py, fmt, &fields, escape, out)
+}
+
+fn format_exact_into(
+    py: Python<'_>,
+    value: &Bound<'_, PyAny>,
+    fmt: &str,
+    escape: bool,
+    out: &mut String,
+) -> PyResult<bool> {
+    if crate::filters::is_stock_datetime(value) {
+        return try_native_into(py, value, fmt, true, escape, out);
+    }
+    if value.get_type().as_ptr() != py.get_type::<PyDate>().as_ptr() {
+        return Ok(false);
+    }
+    if fmt == "c" {
+        push_iso_into(value, out)?;
+        return Ok(true);
+    }
+    if fmt.contains(FALLBACK_CHARS) || fmt.contains(TIME_CHARS) {
+        return Ok(false);
+    }
+    let d = value.cast::<PyDate>()?;
+    let (y, m, dd) = (d.get_year(), u32::from(d.get_month()), u32::from(d.get_day()));
+    let fields = Fields {
+        y,
+        m,
+        d: dd,
+        h: 0,
+        mi: 0,
+        s: 0,
+        us: 0,
+        wd: weekday_mon(y, m, dd),
+        iso: iso_for(value, fmt)?,
+    };
+    run_program_into(py, fmt, &fields, escape, out)
+}
+
+enum ResolvedFmt<'py> {
+    Borrowed(&'py str),
+    PyStr(Bound<'py, PyString>),
+}
+
+impl<'py> ResolvedFmt<'py> {
+    #[inline]
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Borrowed(s) => Some(s),
+            Self::PyStr(s) => s.to_str().ok(),
+        }
+    }
 }
 
 /// Resolve the `date`/`time` filter arg to the format string stock
@@ -666,11 +874,11 @@ fn run_program(py: Python<'_>, fmt: &str, fields: &Fields) -> PyResult<Option<St
 /// read through the live `_format_cache` (`filters::get_format`), keyed by
 /// the active language like stock. `Ok(None)` → Python path (non-string
 /// arg, non-string format value, language not readable natively).
-fn resolve_format<'a>(
-    py: Python<'_>,
-    arg: &'a Bound<'_, PyAny>,
+fn resolve_format<'py>(
+    py: Python<'py>,
+    arg: &'py Bound<'py, PyAny>,
     default_name: &'static str,
-) -> PyResult<Option<std::borrow::Cow<'a, str>>> {
+) -> PyResult<Option<ResolvedFmt<'py>>> {
     let name: &str = if arg.is_none() {
         default_name
     } else {
@@ -686,17 +894,17 @@ fn resolve_format<'a>(
         } else if FORMAT_SETTINGS.contains(&fmt) {
             fmt
         } else {
-            return Ok(Some(std::borrow::Cow::Borrowed(fmt)));
+            return Ok(Some(ResolvedFmt::Borrowed(fmt)));
         }
     };
     let Some(lang) = super::get_language(py) else {
         return Ok(None);
     };
     let v = super::get_format(py, name, lang.as_deref(), true)?;
-    let Ok(v) = v.cast_exact::<PyString>() else {
+    let Ok(v) = v.cast_into_exact::<PyString>() else {
         return Ok(None);
     };
-    Ok(Some(std::borrow::Cow::Owned(v.extract()?)))
+    Ok(Some(ResolvedFmt::PyStr(v)))
 }
 
 /// Terminal-render fast path for `{{ d|date:... }}`.
@@ -712,18 +920,19 @@ pub(crate) fn date_into<'py>(
     if none_or_empty(input)? {
         return Ok(true);
     }
-    let arg = args
-        .first()
-        .cloned()
-        .unwrap_or_else(|| py.None().into_bound(py));
-    if let Some(fmt) = resolve_format(py, &arg, "DATE_FORMAT")? {
-        if let Some(s) = format_exact(py, input, &fmt)? {
-            if escape {
-                crate::render::value::escape_html_into(&s, out);
-            } else {
-                out.push_str(&s);
+    let none;
+    let arg = match args.first() {
+        Some(a) => a,
+        None => {
+            none = py.None().into_bound(py);
+            &none
+        }
+    };
+    if let Some(fmt) = resolve_format(py, arg, "DATE_FORMAT")? {
+        if let Some(fmt_str) = fmt.as_str() {
+            if format_exact_into(py, input, fmt_str, escape, out)? {
+                return Ok(true);
             }
-            return Ok(true);
         }
     }
     Ok(false)
@@ -742,18 +951,19 @@ pub(crate) fn time_into<'py>(
     if none_or_empty(input)? {
         return Ok(true);
     }
-    let arg = args
-        .first()
-        .cloned()
-        .unwrap_or_else(|| py.None().into_bound(py));
-    if let Some(fmt) = resolve_format(py, &arg, "TIME_FORMAT")? {
-        if let Some(s) = try_native(py, input, &fmt, false)? {
-            if escape {
-                crate::render::value::escape_html_into(&s, out);
-            } else {
-                out.push_str(&s);
+    let none;
+    let arg = match args.first() {
+        Some(a) => a,
+        None => {
+            none = py.None().into_bound(py);
+            &none
+        }
+    };
+    if let Some(fmt) = resolve_format(py, arg, "TIME_FORMAT")? {
+        if let Some(fmt_str) = fmt.as_str() {
+            if try_native_into(py, input, fmt_str, false, escape, out)? {
+                return Ok(true);
             }
-            return Ok(true);
         }
     }
     Ok(false)
@@ -778,8 +988,10 @@ pub(crate) fn date<'py>(
     if let Some(fmt) = resolve_format(py, &arg, "DATE_FORMAT")? {
         // Exact `datetime` and `datetime.date` (`date_format` →
         // `dateformat.format` on either is the same program run).
-        if let Some(s) = format_exact(py, input, &fmt)? {
-            return Ok(PyString::new(py, &s).into_any());
+        if let Some(fmt_str) = fmt.as_str() {
+            if let Some(s) = format_exact(py, input, fmt_str)? {
+                return Ok(PyString::new(py, &s).into_any());
+            }
         }
     }
     let u = utils(py)?;
@@ -812,8 +1024,10 @@ pub(crate) fn time<'py>(
         .cloned()
         .unwrap_or_else(|| py.None().into_bound(py));
     if let Some(fmt) = resolve_format(py, &arg, "TIME_FORMAT")? {
-        if let Some(s) = try_native(py, input, &fmt, false)? {
-            return Ok(PyString::new(py, &s).into_any());
+        if let Some(fmt_str) = fmt.as_str() {
+            if let Some(s) = try_native(py, input, fmt_str, false)? {
+                return Ok(PyString::new(py, &s).into_any());
+            }
         }
     }
     let u = utils(py)?;

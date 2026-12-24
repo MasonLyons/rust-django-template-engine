@@ -17,12 +17,25 @@ pub(crate) fn add<'py>(
     args: &[Bound<'py, PyAny>],
     _ae: Option<bool>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    if input.is_exact_instance_of::<PyInt>() && args[0].is_exact_instance_of::<PyInt>() {
+        return input.add(&args[0]);
+    }
     let py = input.py();
     let int_builtin = helpers(py)?.int_builtin.bind(py).clone();
-    match int_builtin
-        .call1((input,))
-        .and_then(|vi| int_builtin.call1((&args[0],)).and_then(|ai| vi.add(&ai)))
-    {
+    let conv: PyResult<Bound<'py, PyAny>> = (|| {
+        let vi = if input.is_exact_instance_of::<PyInt>() {
+            input.clone()
+        } else {
+            int_builtin.call1((input,))?
+        };
+        let ai = if args[0].is_exact_instance_of::<PyInt>() {
+            args[0].clone()
+        } else {
+            int_builtin.call1((&args[0],))?
+        };
+        vi.add(&ai)
+    })();
+    match conv {
         Ok(v) => Ok(v),
         Err(e) if is_ve(py, &e) || is_te(py, &e) => match input.add(&args[0]) {
             Ok(v) => Ok(v),
@@ -80,9 +93,16 @@ pub(crate) fn divisibleby<'py>(
     _ae: Option<bool>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = input.py();
-    let int_builtin = helpers(py)?.int_builtin.bind(py).clone();
-    let vi = int_builtin.call1((input,))?;
-    let ai = int_builtin.call1((&args[0],))?;
+    let vi = if input.is_exact_instance_of::<PyInt>() {
+        input.clone()
+    } else {
+        helpers(py)?.int_builtin.bind(py).call1((input,))?
+    };
+    let ai = if args[0].is_exact_instance_of::<PyInt>() {
+        args[0].clone()
+    } else {
+        helpers(py)?.int_builtin.bind(py).call1((&args[0],))?
+    };
     let divisible = vi.rem(&ai)?.eq(0_i64)?;
     Ok(pyo3::types::PyBool::new(py, divisible)
         .to_owned()

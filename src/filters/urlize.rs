@@ -595,16 +595,16 @@ fn handle_word(
     Ok(())
 }
 
-/// `urlizer(text, ...)` with the per-word Python fallback; `None` when the
-/// native path is unavailable for this call.
-fn urlize_native(
+/// `urlizer(text, ...)` appending directly into `out`.
+fn urlize_native_into(
     py: Python<'_>,
     st: &UrlizerState,
     text: &str,
     o: &Opts,
     limit_obj: &Bound<'_, PyAny>,
-) -> PyResult<String> {
-    let mut out = String::with_capacity(text.len() + text.len() / 2);
+    out: &mut String,
+) -> PyResult<()> {
+    out.reserve(text.len());
     let mut memo: Vec<(String, String)> = Vec::new();
     let mut warned: Vec<&str> = Vec::new();
     let mut rest = text;
@@ -615,7 +615,7 @@ fn urlize_native(
         if !word.is_empty() {
             let mark = out.len();
             let mut needs_warn = false;
-            let res = handle_word(&mut out, word, o, &mut needs_warn);
+            let res = handle_word(out, word, o, &mut needs_warn);
             if needs_warn && res.is_ok() && !warned.contains(&word) {
                 // stock: one `handle_word` (and warning) per distinct word
                 // per call (`local_cache`).
@@ -658,9 +658,21 @@ fn urlize_native(
         rest = &rest[wend..];
         // separator run
         let send = rest.find(|c| !is_sep(c)).unwrap_or(rest.len());
-        push_plain(&mut out, &rest[..send], o);
+        push_plain(out, &rest[..send], o);
         rest = &rest[send..];
     }
+    Ok(())
+}
+
+fn urlize_native(
+    py: Python<'_>,
+    st: &UrlizerState,
+    text: &str,
+    o: &Opts,
+    limit_obj: &Bound<'_, PyAny>,
+) -> PyResult<String> {
+    let mut out = String::with_capacity(text.len() + text.len() / 2);
+    urlize_native_into(py, st, text, o, limit_obj, &mut out)?;
     Ok(out)
 }
 
@@ -737,8 +749,7 @@ fn urlize_common_into<'py>(
                 assume_https,
             };
             let none = py.None().into_bound(py);
-            let res = urlize_native(py, st, text, &o, limit_obj.as_ref().unwrap_or(&none))?;
-            out.push_str(&res);
+            urlize_native_into(py, st, text, &o, limit_obj.as_ref().unwrap_or(&none), out)?;
             return Ok(true);
         }
     }

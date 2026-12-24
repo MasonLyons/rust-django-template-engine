@@ -200,37 +200,150 @@ fn len_i64(n: usize) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
-/// `"%d" % int(d)`.
-fn int_string(dec: &Dec) -> String {
+/// Stack-backed ASCII byte buffer (256 bytes inline, heap fallback for
+/// very large precisions up to 1000).
+enum SmallBytes {
+    Inline { buf: [u8; 256], len: usize },
+    Heap(Vec<u8>),
+}
+
+impl SmallBytes {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        // SAFETY: only ASCII bytes are ever written into SmallBytes.
+        std::str::from_utf8(self.as_slice()).unwrap_or_default()
+    }
+
+    #[inline]
+    fn with_capacity(cap: usize) -> Self {
+        if cap <= 256 {
+            Self::Inline {
+                buf: [0u8; 256],
+                len: 0,
+            }
+        } else {
+            Self::Heap(Vec::with_capacity(cap))
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, b: u8) {
+        match self {
+            Self::Inline { buf, len } if *len < 256 => {
+                buf[*len] = b;
+                *len += 1;
+            }
+            Self::Inline { buf, len } => {
+                let mut v = Vec::with_capacity(*len + 16);
+                v.extend_from_slice(&buf[..*len]);
+                v.push(b);
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => v.push(b),
+        }
+    }
+
+    #[inline]
+    fn extend_from_slice(&mut self, s: &[u8]) {
+        match self {
+            Self::Inline { buf, len } if *len + s.len() <= 256 => {
+                buf[*len..*len + s.len()].copy_from_slice(s);
+                *len += s.len();
+            }
+            Self::Inline { buf, len } => {
+                let mut v = Vec::with_capacity(*len + s.len());
+                v.extend_from_slice(&buf[..*len]);
+                v.extend_from_slice(s);
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => v.extend_from_slice(s),
+        }
+    }
+
+    #[inline]
+    fn push_zeros(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        match self {
+            Self::Inline { buf, len } if *len + count <= 256 => {
+                buf[*len..*len + count].fill(b'0');
+                *len += count;
+            }
+            Self::Inline { buf, len } => {
+                let mut v = Vec::with_capacity(*len + count);
+                v.extend_from_slice(&buf[..*len]);
+                v.resize(*len + count, b'0');
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => v.resize(v.len() + count, b'0'),
+        }
+    }
+}
+
+/// Format an `i64` into a stack buffer and return the valid UTF-8 slice.
+#[inline]
+fn fmt_i64_buf(mut n: i64, buf: &mut [u8; 24]) -> &str {
+    let neg = n < 0;
+    let mut u = n.unsigned_abs();
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (u % 10) as u8;
+        u /= 10;
+        if u == 0 {
+            break;
+        }
+    }
+    if neg {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    // Unused mut warning suppressor not needed if we don't mutate n:
+    let _ = &mut n;
+    std::str::from_utf8(&buf[i..]).unwrap_or_default()
+}
+
+/// `"%d" % int(d)` into a stack-backed buffer.
+fn int_bytes(dec: &Dec) -> SmallBytes {
     let cd = dec.digits();
     let len = len_i64(cd.len());
-    let mut digits: String = if dec.exp >= 0 {
+    if dec.exp >= 0 {
         if cd == b"0" {
-            "0".to_string()
+            let mut b = SmallBytes::with_capacity(1);
+            b.push(b'0');
+            b
         } else {
-            let mut s = String::with_capacity(cd.len() + to_usize(dec.exp) + 1);
+            let extra = to_usize(dec.exp);
+            let mut b = SmallBytes::with_capacity(cd.len() + extra + 1);
             if dec.neg {
-                s.push('-');
+                b.push(b'-');
             }
-            s.push_str(std::str::from_utf8(cd).unwrap_or_default());
-            s.extend(std::iter::repeat_n('0', to_usize(dec.exp)));
-            return s;
+            b.extend_from_slice(cd);
+            b.push_zeros(extra);
+            b
         }
     } else if len + dec.exp > 0 {
         let take = to_usize(len + dec.exp);
-        let mut s = String::with_capacity(take + 1);
+        let mut b = SmallBytes::with_capacity(take + 1);
         if dec.neg {
-            s.push('-');
+            b.push(b'-');
         }
-        s.push_str(std::str::from_utf8(&cd[..take]).unwrap_or_default());
-        return s;
+        b.extend_from_slice(&cd[..take]);
+        b
     } else {
-        "0".to_string()
-    };
-    if dec.neg && digits != "0" {
-        digits.insert(0, '-');
+        let mut b = SmallBytes::with_capacity(1);
+        b.push(b'0');
+        b
     }
-    digits
 }
 
 /// `int(d) - d == 0`.
@@ -248,77 +361,105 @@ fn fraction_is_zero(dec: &Dec) -> bool {
 }
 
 /// Coefficient of `abs(d).quantize(Decimal(1).scaleb(-places), ROUND_HALF_UP)`.
-fn quantize_coef(dec: &Dec, places: usize) -> Vec<u8> {
+fn quantize_coef(dec: &Dec, places: usize) -> SmallBytes {
     let cd = dec.digits();
     let target = -len_i64(places);
     if dec.exp >= target {
         if cd == b"0" {
-            return b"0".to_vec();
+            let mut b = SmallBytes::with_capacity(1);
+            b.push(b'0');
+            return b;
         }
         let extra = to_usize(dec.exp - target);
-        let mut digits = Vec::with_capacity(cd.len() + extra);
+        let mut digits = SmallBytes::with_capacity(cd.len() + extra);
         digits.extend_from_slice(cd);
-        digits.extend(std::iter::repeat_n(b'0', extra));
+        digits.push_zeros(extra);
         return digits;
     }
     let dropped = to_usize(target - dec.exp);
     let len = cd.len();
-    let (mut kept, first_dropped) = match dropped.cmp(&len) {
-        std::cmp::Ordering::Greater => (b"0".to_vec(), b'0'),
-        std::cmp::Ordering::Equal => (b"0".to_vec(), cd[0]),
-        std::cmp::Ordering::Less => (cd[..len - dropped].to_vec(), cd[len - dropped]),
+    // `len <= 200`, so `kept_len <= 201 <= 256`: always fits inline on stack.
+    let mut buf = [0u8; 256];
+    let (mut kept_len, first_dropped) = match dropped.cmp(&len) {
+        std::cmp::Ordering::Greater => {
+            buf[0] = b'0';
+            (1usize, b'0')
+        }
+        std::cmp::Ordering::Equal => {
+            buf[0] = b'0';
+            (1usize, cd[0])
+        }
+        std::cmp::Ordering::Less => {
+            let k = len - dropped;
+            buf[..k].copy_from_slice(&cd[..k]);
+            (k, cd[k])
+        }
     };
     if first_dropped >= b'5' {
-        let mut pos = kept.len();
+        let mut pos = kept_len;
         loop {
             if pos == 0 {
-                kept.insert(0, b'1');
+                buf.copy_within(0..kept_len, 1);
+                buf[0] = b'1';
+                kept_len += 1;
                 break;
             }
             pos -= 1;
-            if kept[pos] == b'9' {
-                kept[pos] = b'0';
+            if buf[pos] == b'9' {
+                buf[pos] = b'0';
             } else {
-                kept[pos] += 1;
+                buf[pos] += 1;
                 break;
             }
         }
     }
-    kept
+    SmallBytes::Inline { buf, len: kept_len }
 }
 
 /// The `number` string stock builds from `rounded_d.as_tuple()`.
-fn rounded_number(dec: &Dec, places: usize) -> String {
-    let coef = quantize_coef(dec, places);
+fn rounded_bytes(dec: &Dec, places: usize) -> SmallBytes {
+    let coef_buf = quantize_coef(dec, places);
+    let coef = coef_buf.as_slice();
     let pad = (places + 1).saturating_sub(coef.len());
     let total = pad + coef.len();
     let split = total - places;
-    let mut s = String::with_capacity(total + 2);
+    let mut s = SmallBytes::with_capacity(total + 2);
     if dec.neg && coef != b"0" {
-        s.push('-');
+        s.push(b'-');
     }
     if pad >= split {
-        s.extend(std::iter::repeat_n('0', split));
-        s.push('.');
-        s.extend(std::iter::repeat_n('0', pad - split));
-        s.push_str(std::str::from_utf8(&coef).unwrap_or_default());
+        s.push_zeros(split);
+        s.push(b'.');
+        s.push_zeros(pad - split);
+        s.extend_from_slice(coef);
     } else {
         let coef_int = split - pad;
-        s.extend(std::iter::repeat_n('0', pad));
-        s.push_str(std::str::from_utf8(&coef[..coef_int]).unwrap_or_default());
-        s.push('.');
-        s.push_str(std::str::from_utf8(&coef[coef_int..]).unwrap_or_default());
+        s.push_zeros(pad);
+        s.extend_from_slice(&coef[..coef_int]);
+        s.push(b'.');
+        s.extend_from_slice(&coef[coef_int..]);
     }
     s
 }
 
+enum Grouping {
+    None,
+    Uniform(usize),
+    Custom(Vec<i64>),
+}
+
 /// `numberformat.format` grouping intervals; `None` for shapes the port
 /// does not model (→ Python).
-#[allow(clippy::option_option)]
-fn intervals(grouping: &Bound<'_, PyAny>) -> Option<Option<Vec<i64>>> {
+fn parse_grouping(grouping: &Bound<'_, PyAny>) -> Option<Grouping> {
     if let Ok(i) = grouping.cast_exact::<PyInt>() {
         let g: i64 = i.extract().ok()?;
-        return Some((g != 0).then(|| vec![g, 0]));
+        if g == 0 {
+            return Some(Grouping::None);
+        }
+        if g > 0 {
+            return Some(Grouping::Uniform(usize::try_from(g).ok()?));
+        }
+        return Some(Grouping::Custom(vec![g, 0]));
     }
     let items: Vec<Bound<'_, PyAny>> = if let Ok(t) = grouping.cast_exact::<PyTuple>() {
         t.iter().collect()
@@ -334,11 +475,136 @@ fn intervals(grouping: &Bound<'_, PyAny>) -> Option<Option<Vec<i64>>> {
     if v.is_empty() {
         return None; // `intervals.pop(0)` IndexError
     }
-    Some(Some(v))
+    if v.len() == 2 && v[1] == 0 && v[0] > 0 {
+        return Some(Grouping::Uniform(usize::try_from(v[0]).ok()?));
+    }
+    Some(Grouping::Custom(v))
 }
 
 fn exact_str<'a>(v: &'a Bound<'_, PyAny>) -> Option<&'a str> {
     v.cast_exact::<PyString>().ok()?.to_str().ok()
+}
+
+/// `formats.number_format(number, decimal_pos, use_l10n, force_grouping)`
+/// appending directly into `out`; returns `Ok(false)` → Python fallback.
+pub(super) fn number_format_into(
+    rc: &mut Rctx<'_>,
+    number: &str,
+    decimal_pos: usize,
+    use_l10n: bool,
+    force_grouping: bool,
+    out: &mut String,
+) -> PyResult<bool> {
+    let py = rc.py();
+    let lang = if use_l10n {
+        match super::get_language(py) {
+            Some(l) => l,
+            None => return Ok(false),
+        }
+    } else {
+        None
+    };
+    let sep_obj = super::get_format(py, "DECIMAL_SEPARATOR", lang.as_deref(), use_l10n)?;
+    let Some(decimal_sep) = exact_str(&sep_obj) else {
+        return Ok(false);
+    };
+    let want_grouping = (use_l10n && !rc.int_str_is_plain()?) || force_grouping;
+    let ts_obj: Bound<'_, PyAny>;
+    let mut grouping = Grouping::None;
+    let mut thousand_sep: &str = "";
+    if want_grouping {
+        let g = super::get_format(py, "NUMBER_GROUPING", lang.as_deref(), use_l10n)?;
+        let Some(parsed) = parse_grouping(&g) else {
+            return Ok(false);
+        };
+        ts_obj = super::get_format(py, "THOUSAND_SEPARATOR", lang.as_deref(), use_l10n)?;
+        if !matches!(parsed, Grouping::None) {
+            let Some(ts) = exact_str(&ts_obj) else {
+                return Ok(false);
+            };
+            thousand_sep = ts;
+            grouping = parsed;
+        }
+    }
+    let (sign, body) = match number.strip_prefix('-') {
+        Some(r) => ("-", r),
+        None => ("", number),
+    };
+    let (int_part, dec_slice) = match body.split_once('.') {
+        Some((i, d)) => (i, &d[..d.len().min(decimal_pos)]),
+        None => (body, ""),
+    };
+    out.push_str(sign);
+    match grouping {
+        Grouping::None => out.push_str(int_part),
+        Grouping::Uniform(group) if int_part.is_ascii() => {
+            let n = int_part.len();
+            if n <= group {
+                out.push_str(int_part);
+            } else {
+                let first = if n % group == 0 { group } else { n % group };
+                out.push_str(&int_part[..first]);
+                let mut pos = first;
+                while pos < n {
+                    out.push_str(thousand_sep);
+                    out.push_str(&int_part[pos..pos + group]);
+                    pos += group;
+                }
+            }
+        }
+        Grouping::Uniform(group) => {
+            let mut iv = vec![i64::try_from(group).unwrap_or(3), 0];
+            let rev_sep: String = thousand_sep.chars().rev().collect();
+            let mut active = iv.remove(0);
+            let mut gd = String::with_capacity(int_part.len() * 2);
+            let mut cnt: i64 = 0;
+            for digit in int_part.chars().rev() {
+                if cnt != 0 && cnt == active {
+                    if !iv.is_empty() {
+                        let nxt = iv.remove(0);
+                        if nxt != 0 {
+                            active = nxt;
+                        }
+                    }
+                    gd.push_str(&rev_sep);
+                    cnt = 0;
+                }
+                gd.push(digit);
+                cnt += 1;
+            }
+            out.extend(gd.chars().rev());
+        }
+        Grouping::Custom(mut iv) => {
+            let rev_sep: String = thousand_sep.chars().rev().collect();
+            let mut active = iv.remove(0);
+            let mut gd = String::with_capacity(int_part.len() * 2);
+            let mut cnt: i64 = 0;
+            for digit in int_part.chars().rev() {
+                if cnt != 0 && cnt == active {
+                    if !iv.is_empty() {
+                        let nxt = iv.remove(0);
+                        if nxt != 0 {
+                            active = nxt;
+                        }
+                    }
+                    gd.push_str(&rev_sep);
+                    cnt = 0;
+                }
+                gd.push(digit);
+                cnt += 1;
+            }
+            out.extend(gd.chars().rev());
+        }
+    }
+    if decimal_pos > 0 {
+        out.push_str(decimal_sep);
+        out.push_str(dec_slice);
+        let pad = decimal_pos - dec_slice.len();
+        if pad > 0 {
+            out.extend(std::iter::repeat_n('0', pad));
+        }
+    }
+    Ok(true)
 }
 
 /// `formats.number_format(number, decimal_pos, use_l10n, force_grouping)`
@@ -350,101 +616,12 @@ pub(super) fn number_format(
     use_l10n: bool,
     force_grouping: bool,
 ) -> PyResult<Option<String>> {
-    let py = rc.py();
-    let lang = if use_l10n {
-        match super::get_language(py) {
-            Some(l) => l,
-            None => return Ok(None),
-        }
-    } else {
-        None
-    };
-    let sep_obj = super::get_format(py, "DECIMAL_SEPARATOR", lang.as_deref(), use_l10n)?;
-    let Some(decimal_sep) = exact_str(&sep_obj) else {
-        return Ok(None);
-    };
-    let want_grouping = (use_l10n && !rc.int_str_is_plain()?) || force_grouping;
-    let mut grouping: Option<(Vec<i64>, String)> = None;
-    if want_grouping {
-        let g = super::get_format(py, "NUMBER_GROUPING", lang.as_deref(), use_l10n)?;
-        let Some(iv) = intervals(&g) else {
-            return Ok(None);
-        };
-        let ts_obj = super::get_format(py, "THOUSAND_SEPARATOR", lang.as_deref(), use_l10n)?;
-        if let Some(iv) = iv {
-            let Some(ts) = exact_str(&ts_obj) else {
-                return Ok(None);
-            };
-            grouping = Some((iv, ts.to_string()));
-        }
-    }
-    let (sign, body) = match number.strip_prefix('-') {
-        Some(r) => ("-", r),
-        None => ("", number),
-    };
-    let (int_part, dec_slice) = match body.split_once('.') {
-        Some((i, d)) => (i, &d[..d.len().min(decimal_pos)]),
-        None => (body, ""),
-    };
     let mut out = String::with_capacity(number.len() + 16);
-    out.push_str(sign);
-    match grouping {
-        Some((mut iv, thousand_sep)) => {
-            if iv.len() == 2
-                && iv[1] == 0
-                && iv[0] > 0
-                && thousand_sep.len() == 1
-                && thousand_sep.is_ascii()
-                && int_part.is_ascii()
-            {
-                let group = usize::try_from(iv[0]).unwrap_or(3);
-                let n = int_part.len();
-                let first = if n % group == 0 { group } else { n % group };
-                let sep_ch = thousand_sep.as_bytes()[0] as char;
-                if n <= group {
-                    out.push_str(int_part);
-                } else {
-                    out.push_str(&int_part[..first]);
-                    let mut pos = first;
-                    while pos < n {
-                        out.push(sep_ch);
-                        out.push_str(&int_part[pos..pos + group]);
-                        pos += group;
-                    }
-                }
-            } else {
-                let rev_sep: String = thousand_sep.chars().rev().collect();
-                let mut active = iv.remove(0);
-                let mut gd = String::with_capacity(int_part.len() * 2);
-                let mut cnt: i64 = 0;
-                for digit in int_part.chars().rev() {
-                    if cnt != 0 && cnt == active {
-                        if !iv.is_empty() {
-                            let nxt = iv.remove(0);
-                            if nxt != 0 {
-                                active = nxt;
-                            }
-                        }
-                        gd.push_str(&rev_sep);
-                        cnt = 0;
-                    }
-                    gd.push(digit);
-                    cnt += 1;
-                }
-                out.extend(gd.chars().rev());
-            }
-        }
-        None => out.push_str(int_part),
+    if number_format_into(rc, number, decimal_pos, use_l10n, force_grouping, &mut out)? {
+        Ok(Some(out))
+    } else {
+        Ok(None)
     }
-    if decimal_pos > 0 {
-        out.push_str(decimal_sep);
-        out.push_str(dec_slice);
-        let pad = decimal_pos - dec_slice.len();
-        if pad > 0 {
-            out.extend(std::iter::repeat_n('0', pad));
-        }
-    }
-    Ok(Some(out))
 }
 
 fn fast<'py>(
@@ -456,45 +633,60 @@ fn fast<'py>(
     let Some((p, force_grouping, use_l10n)) = parse_arg(args) else {
         return Ok(None);
     };
-    // `input_val = str(text)`: the exact str (or SafeString, whose `__str__`
-    // returns itself) is its own `str`; numbers stringify natively.
+    let mut i64_buf = [0u8; 24];
     let owned_str: Bound<'py, PyString>;
-    let (input_val, text): (Bound<'py, PyAny>, &str) =
-        if input.is_exact_instance_of::<PyString>()
-            || std::ptr::eq(input.get_type().as_ptr().cast(), rc.safe_string_ptr)
-        {
-            let Ok(s) = input.cast::<PyString>()?.to_str() else {
-                return Ok(None);
-            };
-            if s.is_empty() {
-                // Decimal("") and float("") both fail → "".
-                return Ok(Some(PyString::new(py, "").into_any()));
-            }
-            (input.clone(), s)
-        } else if input.is_exact_instance_of::<PyInt>()
-            || input.is_exact_instance_of::<PyFloat>()
-            || input.get_type().is(ff(py)?.decimal.bind(py))
-        {
+    let mut input_val: Option<Bound<'py, PyAny>> = None;
+    let text: &str = if input.is_exact_instance_of::<PyString>()
+        || std::ptr::eq(input.get_type().as_ptr().cast(), rc.safe_string_ptr)
+    {
+        let Ok(s) = input.cast::<PyString>()?.to_str() else {
+            return Ok(None);
+        };
+        if s.is_empty() {
+            return Ok(Some(PyString::new(py, "").into_any()));
+        }
+        input_val = Some(input.clone());
+        s
+    } else if input.is_exact_instance_of::<PyInt>() {
+        if let Ok(n) = input.extract::<i64>() {
+            fmt_i64_buf(n, &mut i64_buf)
+        } else {
             owned_str = input.str()?;
             let Ok(t) = owned_str.to_str() else {
                 return Ok(None);
             };
-            (owned_str.clone().into_any(), t)
-        } else {
+            input_val = Some(owned_str.clone().into_any());
+            t
+        }
+    } else if input.is_exact_instance_of::<PyFloat>()
+        || input.get_type().is(ff(py)?.decimal.bind(py))
+    {
+        owned_str = input.str()?;
+        let Ok(t) = owned_str.to_str() else {
             return Ok(None);
         };
+        input_val = Some(owned_str.clone().into_any());
+        t
+    } else {
+        return Ok(None);
+    };
     let Some(d) = parse_decimal(text) else {
         return Ok(None);
     };
     if len_i64(d.coef_len) + d.exp.abs() > 200 {
-        return Ok(Some(input_val));
+        return Ok(Some(match input_val {
+            Some(v) => v,
+            None => input.str()?.into_any(),
+        }));
     }
     let frac_zero = fraction_is_zero(&d);
     let out = if frac_zero && p <= 0 {
-        number_format(rc, &int_string(&d), 0, use_l10n, force_grouping)?
+        let nb = int_bytes(&d);
+        number_format(rc, nb.as_str(), 0, use_l10n, force_grouping)?
     } else {
         let places = to_usize(p.abs());
-        number_format(rc, &rounded_number(&d, places), places, use_l10n, force_grouping)?
+        let nb = rounded_bytes(&d, places);
+        number_format(rc, nb.as_str(), places, use_l10n, force_grouping)?
     };
     match out {
         Some(s) => Ok(Some(mark_safe_str(py, &s)?)),
@@ -517,6 +709,7 @@ pub(crate) fn floatformat_into<'py>(
     let Some((p, force_grouping, use_l10n)) = parse_arg(args) else {
         return Ok(false);
     };
+    let mut i64_buf = [0u8; 24];
     let owned_str: Bound<'py, PyString>;
     let text: &str = if input.is_exact_instance_of::<PyString>()
         || std::ptr::eq(input.get_type().as_ptr().cast(), rc.safe_string_ptr)
@@ -528,8 +721,17 @@ pub(crate) fn floatformat_into<'py>(
             return Ok(true);
         }
         s
-    } else if input.is_exact_instance_of::<PyInt>()
-        || input.is_exact_instance_of::<PyFloat>()
+    } else if input.is_exact_instance_of::<PyInt>() {
+        if let Ok(n) = input.extract::<i64>() {
+            fmt_i64_buf(n, &mut i64_buf)
+        } else {
+            owned_str = input.str()?;
+            let Ok(t) = owned_str.to_str() else {
+                return Ok(false);
+            };
+            t
+        }
+    } else if input.is_exact_instance_of::<PyFloat>()
         || input.get_type().is(ff(py)?.decimal.bind(py))
     {
         owned_str = input.str()?;
@@ -547,18 +749,13 @@ pub(crate) fn floatformat_into<'py>(
         return Ok(false);
     }
     let frac_zero = fraction_is_zero(&d);
-    let formatted = if frac_zero && p <= 0 {
-        number_format(rc, &int_string(&d), 0, use_l10n, force_grouping)?
+    if frac_zero && p <= 0 {
+        let nb = int_bytes(&d);
+        number_format_into(rc, nb.as_str(), 0, use_l10n, force_grouping, out)
     } else {
         let places = to_usize(p.abs());
-        number_format(rc, &rounded_number(&d, places), places, use_l10n, force_grouping)?
-    };
-    match formatted {
-        Some(s) => {
-            out.push_str(&s);
-            Ok(true)
-        }
-        None => Ok(false),
+        let nb = rounded_bytes(&d, places);
+        number_format_into(rc, nb.as_str(), places, use_l10n, force_grouping, out)
     }
 }
 
@@ -586,9 +783,9 @@ mod tests {
     fn num(s: &str, p: i64) -> String {
         let d = parse_decimal(s).unwrap();
         if fraction_is_zero(&d) && p <= 0 {
-            int_string(&d)
+            int_bytes(&d).as_str().to_string()
         } else {
-            rounded_number(&d, to_usize(p.abs()))
+            rounded_bytes(&d, to_usize(p.abs())).as_str().to_string()
         }
     }
 
