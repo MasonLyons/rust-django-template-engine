@@ -212,8 +212,14 @@ enum Mode<'e> {
     Words,
 }
 
+#[inline]
 fn clen(s: &str) -> i64 {
-    i64::try_from(s.chars().count()).unwrap_or(i64::MAX)
+    let n = if s.is_ascii() {
+        s.len()
+    } else {
+        s.chars().count()
+    };
+    i64::try_from(n).unwrap_or(i64::MAX)
 }
 
 /// Run the parser callbacks over `toks`; `None` → Python.
@@ -376,8 +382,9 @@ pub(crate) fn truncatechars_html<'py>(
     };
     if let (Some(n), Some(raw)) = (n, plain_text(&s)?) {
         let normed;
-        let text = if unicode_normalization::is_nfc_quick(raw.chars())
-            == unicode_normalization::IsNormalized::Yes
+        let text = if raw.is_ascii()
+            || unicode_normalization::is_nfc_quick(raw.chars())
+                == unicode_normalization::IsNormalized::Yes
         {
             raw
         } else {
@@ -399,6 +406,103 @@ pub(crate) fn truncatechars_html<'py>(
         }
     }
     truncator_html(&s, "chars", &length, None)
+}
+
+/// Terminal-render fast path for `{{ x|truncatechars_html:N }}`.
+pub(crate) fn truncatechars_html_into<'py>(
+    _rc: &mut Rctx<'py>,
+    input: &Bound<'py, PyAny>,
+    args: &[Bound<'py, PyAny>],
+    _ae: Option<bool>,
+    escape: bool,
+    out: &mut String,
+) -> PyResult<bool> {
+    let py = input.py();
+    let s = input.str()?;
+    let length = match int_of(py, &args[0]) {
+        Ok(v) => v,
+        Err(e) if is_err::<pyo3::exceptions::PyValueError>(py, &e) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let Some(n) = length.extract::<i64>().ok() else {
+        return Ok(false);
+    };
+    if n <= 0 {
+        return Ok(true);
+    }
+    let Some(raw) = plain_text(&s)? else {
+        return Ok(false);
+    };
+    let normed;
+    let text = if raw.is_ascii()
+        || unicode_normalization::is_nfc_quick(raw.chars())
+            == unicode_normalization::IsNormalized::Yes
+    {
+        raw
+    } else {
+        normed = raw.nfc().collect::<String>();
+        normed.as_str()
+    };
+    let Some(toks) = tokenize(text) else {
+        return Ok(false);
+    };
+    let Some((ellipsis, width)) = translated_ellipsis(py)? else {
+        return Ok(false);
+    };
+    let mode = Mode::Chars {
+        length: n,
+        processed: 0,
+        ellipsis: &ellipsis,
+        raw_len: clen(text),
+    };
+    let Some(res) = truncate(&toks, (n - width).max(0), mode) else {
+        return Ok(false);
+    };
+    if escape {
+        crate::render::value::escape_html_into(&res, out);
+    } else {
+        out.push_str(&res);
+    }
+    Ok(true)
+}
+
+/// Terminal-render fast path for `{{ x|truncatewords_html:N }}`.
+pub(crate) fn truncatewords_html_into<'py>(
+    _rc: &mut Rctx<'py>,
+    input: &Bound<'py, PyAny>,
+    args: &[Bound<'py, PyAny>],
+    _ae: Option<bool>,
+    escape: bool,
+    out: &mut String,
+) -> PyResult<bool> {
+    let py = input.py();
+    let s = input.str()?;
+    let length = match int_of(py, &args[0]) {
+        Ok(v) => v,
+        Err(e) if is_err::<pyo3::exceptions::PyValueError>(py, &e) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let Some(n) = length.extract::<i64>().ok() else {
+        return Ok(false);
+    };
+    if n <= 0 {
+        return Ok(true);
+    }
+    let Some(text) = plain_text(&s)? else {
+        return Ok(false);
+    };
+    let Some(toks) = tokenize(text) else {
+        return Ok(false);
+    };
+    let Some(res) = truncate(&toks, n, Mode::Words) else {
+        return Ok(false);
+    };
+    if escape {
+        crate::render::value::escape_html_into(&res, out);
+    } else {
+        out.push_str(&res);
+    }
+    Ok(true)
 }
 
 /// `truncatewords_html`: `Truncator(value).words(length, html=True,

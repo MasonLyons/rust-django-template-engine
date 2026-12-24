@@ -768,7 +768,11 @@ pub(crate) fn urlizetrunc_into<'py>(
 ) -> PyResult<bool> {
     let py = input.py();
     let s = input.str()?;
-    let limit = helpers(py)?.int_builtin.bind(py).call1((&args[0],))?;
+    let limit = if args[0].is_exact_instance_of::<pyo3::types::PyInt>() {
+        args[0].clone()
+    } else {
+        helpers(py)?.int_builtin.bind(py).call1((&args[0],))?
+    };
     urlize_common_into(s, Some(limit), ae, out)
 }
 
@@ -792,6 +796,10 @@ pub(crate) fn urlizetrunc<'py>(
     let py = input.py();
     // stock: `value` is str-coerced (stringfilter) before `int(limit)`.
     let s = input.str()?;
-    let limit = helpers(py)?.int_builtin.bind(py).call1((&args[0],))?;
+    let limit = if args[0].is_exact_instance_of::<pyo3::types::PyInt>() {
+        args[0].clone()
+    } else {
+        helpers(py)?.int_builtin.bind(py).call1((&args[0],))?
+    };
     urlize_common(s, Some(limit), ae)
 }

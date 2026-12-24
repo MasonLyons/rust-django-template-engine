@@ -88,7 +88,11 @@ fn lookup_into(name: &str) -> Option<NativeIntoFn> {
         "capfirst" => Some(strings::capfirst_into),
         "upper" => Some(strings::upper_into),
         "lower" => Some(strings::lower_into),
+        "striptags" => Some(strings::striptags_into),
+        "truncatechars" => Some(strings::truncatechars_into),
         "truncatewords" => Some(strings::truncatewords_into),
+        "truncatechars_html" => Some(truncate_html::truncatechars_html_into),
+        "truncatewords_html" => Some(truncate_html::truncatewords_html_into),
         _ => None,
     }
 }

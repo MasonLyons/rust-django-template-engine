@@ -13,6 +13,9 @@ use unicode_normalization::UnicodeNormalization;
 use super::{is_err, trans_state, utils, TransState};
 
 pub(super) fn int_of<'py>(py: Python<'py>, v: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    if v.is_exact_instance_of::<pyo3::types::PyInt>() {
+        return Ok(v.clone());
+    }
     helpers(py)?.int_builtin.bind(py).call1((v,))
 }
 
@@ -202,6 +205,139 @@ pub(crate) fn truncatewords_into<'py>(
         out.push_str(&buf);
     }
     Ok(true)
+}
+
+/// Terminal-render fast path for `{{ x|truncatechars:N }}`.
+pub(crate) fn truncatechars_into<'py>(
+    _rc: &mut Rctx<'py>,
+    input: &Bound<'py, PyAny>,
+    args: &[Bound<'py, PyAny>],
+    _ae: Option<bool>,
+    escape: bool,
+    out: &mut String,
+) -> PyResult<bool> {
+    let py = input.py();
+    if !input.is_exact_instance_of::<PyString>() {
+        return Ok(false);
+    }
+    let length = match int_of(py, &args[0]) {
+        Ok(v) => v,
+        Err(e) if is_err::<pyo3::exceptions::PyValueError>(py, &e) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let Ok(length_i) = length.extract::<i64>() else {
+        return Ok(false);
+    };
+    if length_i <= 0 {
+        return Ok(true);
+    }
+    let Ok(raw) = input.cast::<PyString>()?.to_str() else {
+        return Ok(false);
+    };
+    let push_s = |s: &str, out: &mut String| {
+        if escape {
+            crate::render::value::escape_html_into(s, out);
+        } else {
+            out.push_str(s);
+        }
+    };
+    // ASCII fast path: already NFC, 1 byte == 1 non-combining char.
+    if raw.is_ascii() {
+        let limit = usize::try_from(length_i).unwrap_or(usize::MAX);
+        if raw.len() <= limit {
+            push_s(raw, out);
+            return Ok(true);
+        }
+        let Some((ellipsis, width)) = translated_ellipsis(py)? else {
+            return Ok(false);
+        };
+        let cut_len = usize::try_from((length_i - width).max(0)).unwrap_or(0).min(raw.len());
+        let res = add_truncation_text(&raw[..cut_len], &ellipsis);
+        push_s(&res, out);
+        return Ok(true);
+    }
+    let normed;
+    let text = if unicode_normalization::is_nfc_quick(raw.chars())
+        == unicode_normalization::IsNormalized::Yes
+    {
+        raw
+    } else {
+        normed = raw.nfc().collect::<String>();
+        normed.as_str()
+    };
+    let mut count: i64 = 0;
+    let mut truncates = false;
+    for c in text.chars() {
+        if unicode_normalization::char::canonical_combining_class(c) != 0 {
+            continue;
+        }
+        count += 1;
+        if count > length_i {
+            truncates = true;
+            break;
+        }
+    }
+    if !truncates {
+        push_s(text, out);
+        return Ok(true);
+    }
+    let Some((ellipsis, width)) = translated_ellipsis(py)? else {
+        return Ok(false);
+    };
+    let truncate_len = (length_i - width).max(0);
+    let mut s_len: i64 = 0;
+    let mut end_index: Option<usize> = None;
+    for (i, c) in text.char_indices() {
+        if unicode_normalization::char::canonical_combining_class(c) != 0 {
+            continue;
+        }
+        s_len += 1;
+        if end_index.is_none() && s_len > truncate_len {
+            end_index = Some(i);
+        }
+        if s_len > length_i {
+            let cut = text.get(..end_index.unwrap_or(0)).unwrap_or("");
+            let res = add_truncation_text(cut, &ellipsis);
+            push_s(&res, out);
+            return Ok(true);
+        }
+    }
+    push_s(text, out);
+    Ok(true)
+}
+
+/// Terminal-render fast path for `{{ x|striptags }}`.
+pub(crate) fn striptags_into<'py>(
+    _rc: &mut Rctx<'py>,
+    input: &Bound<'py, PyAny>,
+    _args: &[Bound<'py, PyAny>],
+    _ae: Option<bool>,
+    escape: bool,
+    out: &mut String,
+) -> PyResult<bool> {
+    let s = input.str()?;
+    let Ok(text) = s.to_str() else {
+        return Ok(false);
+    };
+    match strip_simple(text) {
+        Strip::Unchanged => {
+            if escape {
+                crate::render::value::escape_html_into(text, out);
+            } else {
+                out.push_str(text);
+            }
+            Ok(true)
+        }
+        Strip::Done(res) => {
+            if escape {
+                crate::render::value::escape_html_into(&res, out);
+            } else {
+                out.push_str(&res);
+            }
+            Ok(true)
+        }
+        Strip::Fallback => Ok(false),
+    }
 }
 
 /// `capfirst`: `value and value[0].upper() + value[1:]`
