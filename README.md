@@ -22,7 +22,7 @@ TEMPLATES = [
 ]
 ```
 
-> **Status:** early (0.4.5). Correctness is gated on Django's own test suite,
+> **Status:** early (0.4.6). Correctness is gated on Django's own test suite,
 > but the project hasn't had wide production use yet.
 
 ## Contents
