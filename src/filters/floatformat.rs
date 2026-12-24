@@ -485,47 +485,14 @@ fn exact_str<'a>(v: &'a Bound<'_, PyAny>) -> Option<&'a str> {
     v.cast_exact::<PyString>().ok()?.to_str().ok()
 }
 
-/// `formats.number_format(number, decimal_pos, use_l10n, force_grouping)`
-/// appending directly into `out`; returns `Ok(false)` → Python fallback.
-pub(super) fn number_format_into(
-    rc: &mut Rctx<'_>,
+fn write_formatted_number(
     number: &str,
     decimal_pos: usize,
-    use_l10n: bool,
-    force_grouping: bool,
+    decimal_sep: &str,
+    grouping: Option<(&crate::render::context::CachedGrouping, &str)>,
     out: &mut String,
-) -> PyResult<bool> {
-    let py = rc.py();
-    let lang = if use_l10n {
-        match super::get_language(py) {
-            Some(l) => l,
-            None => return Ok(false),
-        }
-    } else {
-        super::LangVal::None
-    };
-    let sep_obj = super::get_format(py, "DECIMAL_SEPARATOR", lang.as_deref(), use_l10n)?;
-    let Some(decimal_sep) = exact_str(&sep_obj) else {
-        return Ok(false);
-    };
-    let want_grouping = (use_l10n && !rc.int_str_is_plain()?) || force_grouping;
-    let ts_obj: Bound<'_, PyAny>;
-    let mut grouping = Grouping::None;
-    let mut thousand_sep: &str = "";
-    if want_grouping {
-        let g = super::get_format(py, "NUMBER_GROUPING", lang.as_deref(), use_l10n)?;
-        let Some(parsed) = parse_grouping(&g) else {
-            return Ok(false);
-        };
-        ts_obj = super::get_format(py, "THOUSAND_SEPARATOR", lang.as_deref(), use_l10n)?;
-        if !matches!(parsed, Grouping::None) {
-            let Some(ts) = exact_str(&ts_obj) else {
-                return Ok(false);
-            };
-            thousand_sep = ts;
-            grouping = parsed;
-        }
-    }
+) {
+    use crate::render::context::CachedGrouping;
     let (sign, body) = match number.strip_prefix('-') {
         Some(r) => ("-", r),
         None => ("", number),
@@ -536,8 +503,9 @@ pub(super) fn number_format_into(
     };
     out.push_str(sign);
     match grouping {
-        Grouping::None => out.push_str(int_part),
-        Grouping::Uniform(group) if int_part.is_ascii() => {
+        None => out.push_str(int_part),
+        Some((CachedGrouping::Uniform(group), thousand_sep)) if int_part.is_ascii() => {
+            let group = *group;
             let n = int_part.len();
             if n <= group {
                 out.push_str(int_part);
@@ -552,8 +520,8 @@ pub(super) fn number_format_into(
                 }
             }
         }
-        Grouping::Uniform(group) => {
-            let mut iv = vec![i64::try_from(group).unwrap_or(3), 0];
+        Some((CachedGrouping::Uniform(group), thousand_sep)) => {
+            let mut iv = vec![i64::try_from(*group).unwrap_or(3), 0];
             let rev_sep: String = thousand_sep.chars().rev().collect();
             let mut active = iv.remove(0);
             let mut gd = String::with_capacity(int_part.len() * 2);
@@ -574,7 +542,8 @@ pub(super) fn number_format_into(
             }
             out.extend(gd.chars().rev());
         }
-        Grouping::Custom(mut iv) => {
+        Some((CachedGrouping::Custom(iv_ref), thousand_sep)) => {
+            let mut iv = iv_ref.clone();
             let rev_sep: String = thousand_sep.chars().rev().collect();
             let mut active = iv.remove(0);
             let mut gd = String::with_capacity(int_part.len() * 2);
@@ -604,6 +573,57 @@ pub(super) fn number_format_into(
             out.extend(std::iter::repeat_n('0', pad));
         }
     }
+}
+
+/// `formats.number_format(number, decimal_pos, use_l10n, force_grouping)`
+/// appending directly into `out`; returns `Ok(false)` → Python fallback.
+pub(super) fn number_format_into(
+    rc: &mut Rctx<'_>,
+    number: &str,
+    decimal_pos: usize,
+    use_l10n: bool,
+    force_grouping: bool,
+    out: &mut String,
+) -> PyResult<bool> {
+    let want_grouping = (use_l10n && !rc.int_str_is_plain()?) || force_grouping;
+    if use_l10n {
+        return Ok(rc
+            .env_with_num_fmt_l10n(want_grouping, |decimal_sep, grouping| {
+                write_formatted_number(number, decimal_pos, decimal_sep, grouping, out);
+            })?
+            .is_some());
+    }
+    let py = rc.py();
+    let sep_obj = super::get_format(py, "DECIMAL_SEPARATOR", None, false)?;
+    let Some(decimal_sep) = exact_str(&sep_obj) else {
+        return Ok(false);
+    };
+    let ts_obj: Bound<'_, PyAny>;
+    let mut grouping: Option<(crate::render::context::CachedGrouping, &str)> = None;
+    if want_grouping {
+        let g = super::get_format(py, "NUMBER_GROUPING", None, false)?;
+        let Some(parsed) = parse_grouping(&g) else {
+            return Ok(false);
+        };
+        ts_obj = super::get_format(py, "THOUSAND_SEPARATOR", None, false)?;
+        match parsed {
+            Grouping::None => {}
+            Grouping::Uniform(u) => {
+                let Some(ts) = exact_str(&ts_obj) else {
+                    return Ok(false);
+                };
+                grouping = Some((crate::render::context::CachedGrouping::Uniform(u), ts));
+            }
+            Grouping::Custom(v) => {
+                let Some(ts) = exact_str(&ts_obj) else {
+                    return Ok(false);
+                };
+                grouping = Some((crate::render::context::CachedGrouping::Custom(v), ts));
+            }
+        }
+    }
+    let g_ref = grouping.as_ref().map(|(cg, ts)| (cg, *ts));
+    write_formatted_number(number, decimal_pos, decimal_sep, g_ref, out);
     Ok(true)
 }
 
@@ -637,7 +657,7 @@ fn fast<'py>(
     let owned_str: Bound<'py, PyString>;
     let mut input_val: Option<Bound<'py, PyAny>> = None;
     let text: &str = if input.is_exact_instance_of::<PyString>()
-        || std::ptr::eq(input.get_type().as_ptr().cast(), rc.safe_string_ptr)
+        || std::ptr::eq(crate::render::value::type_ptr(input), rc.safe_string_ptr)
     {
         let Ok(s) = input.cast::<PyString>()?.to_str() else {
             return Ok(None);
@@ -659,7 +679,10 @@ fn fast<'py>(
             t
         }
     } else if input.is_exact_instance_of::<PyFloat>()
-        || input.get_type().is(ff(py)?.decimal.bind(py))
+        || std::ptr::eq(
+            crate::render::value::type_ptr(input),
+            ff(py)?.decimal.as_ptr().cast(),
+        )
     {
         owned_str = input.str()?;
         let Ok(t) = owned_str.to_str() else {
@@ -712,7 +735,7 @@ pub(crate) fn floatformat_into<'py>(
     let mut i64_buf = [0u8; 24];
     let owned_str: Bound<'py, PyString>;
     let text: &str = if input.is_exact_instance_of::<PyString>()
-        || std::ptr::eq(input.get_type().as_ptr().cast(), rc.safe_string_ptr)
+        || std::ptr::eq(crate::render::value::type_ptr(input), rc.safe_string_ptr)
     {
         let Ok(s) = input.cast::<PyString>()?.to_str() else {
             return Ok(false);
@@ -732,7 +755,10 @@ pub(crate) fn floatformat_into<'py>(
             t
         }
     } else if input.is_exact_instance_of::<PyFloat>()
-        || input.get_type().is(ff(py)?.decimal.bind(py))
+        || std::ptr::eq(
+            crate::render::value::type_ptr(input),
+            ff(py)?.decimal.as_ptr().cast(),
+        )
     {
         owned_str = input.str()?;
         let Ok(t) = owned_str.to_str() else {

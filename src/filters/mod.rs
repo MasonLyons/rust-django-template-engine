@@ -934,7 +934,7 @@ pub(crate) fn lazy_gettext_str<'py>(
     }) else {
         return Ok(None);
     };
-    if !value.get_type().is(proxy.bind(py)) {
+    if !std::ptr::eq(crate::render::value::type_ptr(value), proxy.as_ptr().cast()) {
         return Ok(None);
     }
     let Ok(args) = value.getattr(pyo3::intern!(py, "_args")) else {
@@ -955,7 +955,10 @@ pub(crate) fn lazy_gettext_str<'py>(
     }
     let msg = args.get_item(0)?;
     let h = crate::render::value::helpers(py)?;
-    let safe = msg.get_type().is(h.safe_string.bind(py));
+    let safe = std::ptr::eq(
+        crate::render::value::type_ptr(&msg),
+        h.safe_string.as_ptr().cast(),
+    );
     if !safe && !msg.is_exact_instance_of::<PyString>() {
         return Ok(None);
     }
@@ -1066,11 +1069,12 @@ fn tz_datetimeobject(py: Python<'_>) -> Option<&Bound<'_, pyo3::types::PyType>> 
 pub(crate) fn is_stock_datetime(value: &Bound<'_, PyAny>) -> bool {
     use pyo3::types::PyDateTime;
     let py = value.py();
-    let ty = value.get_type();
-    if ty.as_ptr() == py.get_type::<PyDateTime>().as_ptr() {
+    let tp = crate::render::value::type_ptr(value);
+    if std::ptr::eq(tp, py.get_type::<PyDateTime>().as_ptr().cast()) {
         return true;
     }
-    value.is_instance_of::<PyDateTime>() && tz_datetimeobject(py).is_some_and(|t| ty.is(t))
+    value.is_instance_of::<PyDateTime>()
+        && tz_datetimeobject(py).is_some_and(|t| std::ptr::eq(tp, t.as_ptr().cast()))
 }
 
 /// Native `django.utils.timezone.template_localtime(value, use_tz)` for an
@@ -1100,6 +1104,7 @@ pub(crate) fn py_utc(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
 }
 
 pub(crate) fn template_localtime_exact<'py>(
+    rctx: &Rctx<'py>,
     value: &Bound<'py, PyAny>,
     use_tz: Option<bool>,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
@@ -1107,7 +1112,10 @@ pub(crate) fn template_localtime_exact<'py>(
     let py = value.py();
     // Exact `datetime.date` (not `datetime.datetime`): `isinstance(value, datetime)`
     // is False in stock `template_localtime`, so it is always the identity.
-    if value.get_type().as_ptr() == py.get_type::<PyDate>().as_ptr() {
+    if std::ptr::eq(
+        crate::render::value::type_ptr(value),
+        py.get_type::<PyDate>().as_ptr().cast(),
+    ) {
         return Ok(Some(value.clone()));
     }
     if !is_stock_datetime(value) {
@@ -1120,8 +1128,8 @@ pub(crate) fn template_localtime_exact<'py>(
     };
     let use_tz = match use_tz {
         Some(b) => b,
-        None => match setting(py, "USE_TZ") {
-            Some(v) => v.is_truthy()?,
+        None => match rctx.env_use_tz_setting()? {
+            Some(b) => b,
             None => return Ok(None),
         },
     };
@@ -1133,14 +1141,17 @@ pub(crate) fn template_localtime_exact<'py>(
     if !is_utc && value.call_method0(pyo3::intern!(py, "utcoffset"))?.is_none() {
         return Ok(Some(value.clone()));
     }
-    let is_exact_dt = value.get_type().as_ptr() == py.get_type::<PyDateTime>().as_ptr();
+    let is_exact_dt = std::ptr::eq(
+        crate::render::value::type_ptr(value),
+        py.get_type::<PyDateTime>().as_ptr().cast(),
+    );
     if !is_exact_dt {
         match value.getattr_opt(pyo3::intern!(py, "convert_to_local_time"))? {
             Some(c) if !c.is_truthy()? => return Ok(Some(value.clone())),
             _ => {}
         }
     }
-    let Some(tz) = current_timezone(py)? else {
+    let Some(tz) = rctx.env_current_tz()? else {
         return Ok(None);
     };
     // Exact `datetime` already in `datetime.timezone.utc` targeting UTC:

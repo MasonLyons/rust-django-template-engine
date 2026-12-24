@@ -167,17 +167,25 @@ pub(crate) fn mark_safe_str<'py>(
         .call1((PyString::new(py, s),))
 }
 
+/// Borrowed `Py_TYPE(obj)` pointer — one memory load, zero `Py_INCREF`/`Py_DECREF`.
+#[inline]
+pub(crate) fn type_ptr(obj: &Bound<'_, PyAny>) -> *mut pyo3::ffi::PyTypeObject {
+    // SAFETY: `obj` is a live Python object.
+    unsafe { pyo3::ffi::Py_TYPE(obj.as_ptr()) }
+}
+
 pub(crate) fn is_safe_data(v: &Bound<'_, PyAny>) -> PyResult<bool> {
     if v.is_exact_instance_of::<PyString>()
         || v.is_exact_instance_of::<PyInt>()
         || v.is_exact_instance_of::<PyFloat>()
+        || v.is_exact_instance_of::<PyBool>()
         || v.is_none()
     {
         return Ok(false);
     }
     let py = v.py();
     let h = helpers(py)?;
-    if v.get_type().as_ptr() == h.safe_string.as_ptr() {
+    if std::ptr::eq(type_ptr(v), h.safe_string.as_ptr().cast()) {
         return Ok(true);
     }
     v.is_instance(h.safe_data.bind(py))
@@ -327,7 +335,7 @@ pub(crate) fn conditional_escape_str(v: &Bound<'_, PyAny>) -> PyResult<String> {
 pub(crate) fn conditional_escape_into(v: &Bound<'_, PyAny>, out: &mut String) -> PyResult<()> {
     let py = v.py();
     let h = helpers(py)?;
-    if v.get_type().as_ptr() == h.safe_string.bind(py).as_ptr() {
+    if std::ptr::eq(type_ptr(v), h.safe_string.as_ptr().cast()) {
         if let Ok(s) = v.cast::<PyString>() {
             if let Ok(rs) = s.to_str() {
                 out.push_str(rs);
@@ -611,7 +619,11 @@ fn lookup_bit<'a, 'py>(
             // Exact dict: a miss is `None`, not a raised KeyError.
             let got = match current.cast_exact::<PyDict>() {
                 Ok(d) => d.get_item(key),
-                Err(_) => current.get_item(key).map(Some),
+                Err(_) => {
+                    let r = current.get_item(key).map(Some);
+                    rctx.invalidate_env();
+                    r
+                }
             };
             match got {
                 Ok(Some(v)) => return Ok(v),
@@ -676,10 +688,14 @@ fn lookup_bit<'a, 'py>(
         if let Some(probe) = generic_attr_probe(current, key) {
             probe
         } else {
-            current.getattr(key).map(Some)
+            let r = current.getattr(key).map(Some);
+            rctx.invalidate_env();
+            r
         }
     } else {
-        current.getattr(key).map(Some)
+        let r = current.getattr(key).map(Some);
+        rctx.invalidate_env();
+        r
     };
     match attr {
         Ok(Some(v)) => return Ok(v),
@@ -911,7 +927,9 @@ fn handle_callable<'py>(
             return rctx.engine.getattr(pyo3::intern!(py, "string_if_invalid"));
         }
     }
-    match current.call0() {
+    let call_res = current.call0();
+    rctx.invalidate_env();
+    match call_res {
         Ok(v) => Ok(v),
         Err(e) if matches_err::<PyTypeError>(py, &e) => {
             let h = helpers(py)?;
@@ -1517,6 +1535,7 @@ fn apply_filter<'py>(
         a.extend_from_slice(arg_vals);
         func.call(&PyTuple::new(py, a)?, None)?
     };
+    rctx.invalidate_env();
     Ok(if input_was_safe {
         mark_safe_bound(&new_obj)?
     } else {
@@ -1553,7 +1572,7 @@ pub(crate) fn render_value_in_context_into<'py>(
     //    five entities (single pass: replacements never re-scan inserted
     //    text); autoescape off → the whole chain is the identity. Lone
     //    surrogates (to_str error) keep the Python path.
-    if std::ptr::eq(value.get_type().as_ptr().cast(), rctx.safe_string_ptr) {
+    if std::ptr::eq(type_ptr(value), rctx.safe_string_ptr) {
         if let Ok(s) = value.cast::<PyString>() {
             out.push_str(&s.to_string_lossy());
             return Ok(());
@@ -1616,7 +1635,7 @@ fn template_localtime<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = rctx.py();
     let use_tz = rctx.use_tz()?;
-    if let Some(v) = crate::filters::template_localtime_exact(&value, use_tz)? {
+    if let Some(v) = crate::filters::template_localtime_exact(rctx, &value, use_tz)? {
         return Ok(v);
     }
     let kwargs = PyDict::new(py);
@@ -1746,32 +1765,28 @@ fn native_render_into<'py>(
         if !rctx.int_str_is_plain()? {
             return Ok(Native::Python);
         }
-        let Some(lang) = crate::filters::get_language(py) else {
-            return Ok(Native::Python);
-        };
-        let sep = crate::filters::get_format(py, "DECIMAL_SEPARATOR", lang.as_deref(), true)?;
-        let Ok(sep) = sep.cast_exact::<PyString>() else {
-            return Ok(Native::Python);
-        };
-        let Ok(sep) = sep.to_str() else {
-            return Ok(Native::Python);
-        };
-        let (sign, digits) = match s.strip_prefix('-') {
-            Some(rest) => ("-", rest),
-            None => ("", s),
-        };
-        out.push_str(sign);
-        match digits.split_once('.') {
-            Some((int_part, dec_part)) => {
-                out.push_str(int_part);
-                if !dec_part.is_empty() {
-                    out.push_str(sep);
-                    out.push_str(dec_part);
+        let formatted = rctx.env_with_num_fmt_l10n(false, |sep, _| {
+            let (sign, digits) = match s.strip_prefix('-') {
+                Some(rest) => ("-", rest),
+                None => ("", s),
+            };
+            out.push_str(sign);
+            match digits.split_once('.') {
+                Some((int_part, dec_part)) => {
+                    out.push_str(int_part);
+                    if !dec_part.is_empty() {
+                        out.push_str(sep);
+                        out.push_str(dec_part);
+                    }
                 }
+                None => out.push_str(digits),
             }
-            None => out.push_str(digits),
-        }
-        return Ok(Native::Done);
+        })?;
+        return if formatted.is_some() {
+            Ok(Native::Done)
+        } else {
+            Ok(Native::Python)
+        };
     }
     // Stock `tz.datetimeobject` (the `localtime`/`timezone` filters'
     // result) renders exactly like a datetime.
@@ -1786,23 +1801,28 @@ fn native_render_into<'py>(
             }
         }
         let l10n = rctx.use_l10n()?.unwrap_or(true);
-        let lang = if l10n {
-            match crate::filters::get_language(py) {
-                Some(l) => l,
-                None => return Ok(Native::Localtimed(v)),
-            }
-        } else {
-            crate::filters::LangVal::None
-        };
         let fmt_type = if is_dt { "DATETIME_FORMAT" } else { "DATE_FORMAT" };
-        let fmt = crate::filters::get_format(py, fmt_type, lang.as_deref(), l10n)?;
+        let ae = rctx.autoescape()?;
+        if l10n {
+            if let Some(fmt_obj) = rctx.env_format_l10n(fmt_type)? {
+                if let Ok(fmt) = fmt_obj.to_str() {
+                    return if crate::filters::dates::format_exact_into_rc(rctx, &v, fmt, ae, out)? {
+                        Ok(Native::Done)
+                    } else {
+                        Ok(Native::Localtimed(v))
+                    };
+                }
+            }
+            return Ok(Native::Localtimed(v));
+        }
+        let fmt = crate::filters::get_format(py, fmt_type, None, false)?;
         let Ok(fmt) = fmt.cast_exact::<PyString>() else {
             return Ok(Native::Localtimed(v));
         };
         let Ok(fmt) = fmt.to_str() else {
             return Ok(Native::Localtimed(v));
         };
-        return if crate::filters::dates::format_exact_into(py, &v, fmt, rctx.autoescape()?, out)? {
+        return if crate::filters::dates::format_exact_into_rc(rctx, &v, fmt, ae, out)? {
             Ok(Native::Done)
         } else {
             Ok(Native::Localtimed(v))
@@ -1847,7 +1867,11 @@ fn native_render_into<'py>(
     }
     let s = match crate::filters::lazy_gettext_str(value)? {
         Some(s) => s,
-        None => value.str()?,
+        None => {
+            let r = value.str()?;
+            rctx.invalidate_env();
+            r
+        }
     };
     if !rctx.autoescape()? {
         out.push_str(&s.to_string_lossy());
@@ -1859,7 +1883,7 @@ fn native_render_into<'py>(
             return Ok(Native::Done);
         }
     }
-    if std::ptr::eq(s.get_type().as_ptr().cast(), rctx.safe_string_ptr) {
+    if std::ptr::eq(type_ptr(&s), rctx.safe_string_ptr) {
         out.push_str(&s.to_string_lossy());
         return Ok(Native::Done);
     }

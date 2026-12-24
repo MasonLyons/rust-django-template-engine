@@ -372,7 +372,10 @@ fn push_iso_into(value: &Bound<'_, PyAny>, out: &mut String) -> PyResult<()> {
                 return Ok(());
             }
         }
-    } else if value.get_type().as_ptr() == py.get_type::<PyDate>().as_ptr() {
+    } else if std::ptr::eq(
+        crate::render::value::type_ptr(value),
+        py.get_type::<PyDate>().as_ptr().cast(),
+    ) {
         let d = value.cast::<PyDate>()?;
         push_4d(out, d.get_year());
         out.push('-');
@@ -732,7 +735,10 @@ pub(crate) fn format_exact(
     if crate::filters::is_stock_datetime(value) {
         return try_native(py, value, fmt, true);
     }
-    if value.get_type().as_ptr() != py.get_type::<PyDate>().as_ptr() {
+    if !std::ptr::eq(
+        crate::render::value::type_ptr(value),
+        py.get_type::<PyDate>().as_ptr().cast(),
+    ) {
         return Ok(None);
     }
     if fmt.contains(FALLBACK_CHARS) || fmt.contains(TIME_CHARS) {
@@ -754,27 +760,15 @@ pub(crate) fn format_exact(
     run_program(py, fmt, &fields)
 }
 
-/// Render `fmt` against `fields` directly into `out` through the
-/// per-language program cache (zero temporary `String` when no escaping is
-/// needed).
-fn run_program_into(
+fn run_program_into_with_state(
     py: Python<'_>,
+    real: u8,
+    lang: &str,
     fmt: &str,
     fields: &Fields,
     escape: bool,
     out: &mut String,
 ) -> PyResult<bool> {
-    let Some((real, lang_val)) = super::trans_state_fast(py) else {
-        return Ok(false);
-    };
-    let lang: &str = if real == 0 {
-        ""
-    } else {
-        match lang_val.as_deref() {
-            Some(s) => s,
-            None => "\0deactivated",
-        }
-    };
     let hit = CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.real != real || c.lang != lang {
@@ -820,6 +814,50 @@ fn run_program_into(
     Ok(true)
 }
 
+/// Render `fmt` against `fields` directly into `out` through the
+/// per-language program cache (zero temporary `String` when no escaping is
+/// needed), reading the translation snapshot from `rc.env` (zero Python calls
+/// after the first date/time format in a render).
+fn run_program_into_rc(
+    rc: &Rctx<'_>,
+    fmt: &str,
+    fields: &Fields,
+    escape: bool,
+    out: &mut String,
+) -> PyResult<bool> {
+    let py = rc.py();
+    match rc.env_with_trans_state(|real, lang| {
+        run_program_into_with_state(py, real, lang, fmt, fields, escape, out)
+    }) {
+        Some(res) => res,
+        None => Ok(false),
+    }
+}
+
+/// Render `fmt` against `fields` directly into `out` through the
+/// per-language program cache (zero temporary `String` when no escaping is
+/// needed).
+fn run_program_into(
+    py: Python<'_>,
+    fmt: &str,
+    fields: &Fields,
+    escape: bool,
+    out: &mut String,
+) -> PyResult<bool> {
+    let Some((real, lang_val)) = super::trans_state_fast(py) else {
+        return Ok(false);
+    };
+    let lang: &str = if real == 0 {
+        ""
+    } else {
+        match lang_val.as_deref() {
+            Some(s) => s,
+            None => "\0deactivated",
+        }
+    };
+    run_program_into_with_state(py, real, lang, fmt, fields, escape, out)
+}
+
 /// Render `fmt` against `fields` through the per-language program cache.
 fn run_program(py: Python<'_>, fmt: &str, fields: &Fields) -> PyResult<Option<String>> {
     let mut out = String::with_capacity(32);
@@ -830,8 +868,57 @@ fn run_program(py: Python<'_>, fmt: &str, fields: &Fields) -> PyResult<Option<St
     }
 }
 
-fn try_native_into(
-    py: Python<'_>,
+enum ResolvedFmt<'py> {
+    Borrowed(&'py str),
+    PyStr(Bound<'py, PyString>),
+}
+
+impl<'py> ResolvedFmt<'py> {
+    #[inline]
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Borrowed(s) => Some(s),
+            Self::PyStr(s) => s.to_str().ok(),
+        }
+    }
+}
+
+/// Resolve the `date`/`time` filter arg to the format string stock
+/// `get_format(arg or default_name)` returns.
+fn resolve_format<'py>(
+    py: Python<'py>,
+    arg: &'py Bound<'py, PyAny>,
+    default_name: &'static str,
+) -> PyResult<Option<ResolvedFmt<'py>>> {
+    let name: &str = if arg.is_none() {
+        default_name
+    } else {
+        let Ok(s) = arg.cast::<PyString>() else {
+            return Ok(None);
+        };
+        let Ok(fmt) = s.to_str() else {
+            return Ok(None);
+        };
+        if fmt.is_empty() {
+            default_name
+        } else if FORMAT_SETTINGS.contains(&fmt) {
+            fmt
+        } else {
+            return Ok(Some(ResolvedFmt::Borrowed(fmt)));
+        }
+    };
+    let Some(lang) = super::get_language(py) else {
+        return Ok(None);
+    };
+    let v = super::get_format(py, name, lang.as_deref(), true)?;
+    let Ok(v) = v.cast_into_exact::<PyString>() else {
+        return Ok(None);
+    };
+    Ok(Some(ResolvedFmt::PyStr(v)))
+}
+
+fn try_native_into_rc(
+    rc: &Rctx<'_>,
     value: &Bound<'_, PyAny>,
     fmt: &str,
     date_only_ok: bool,
@@ -863,20 +950,24 @@ fn try_native_into(
         wd: weekday_mon(dt.get_year(), u32::from(dt.get_month()), u32::from(dt.get_day())),
         iso: iso_for(value, fmt)?,
     };
-    run_program_into(py, fmt, &fields, escape, out)
+    run_program_into_rc(rc, fmt, &fields, escape, out)
 }
 
-pub(crate) fn format_exact_into(
-    py: Python<'_>,
+pub(crate) fn format_exact_into_rc(
+    rc: &Rctx<'_>,
     value: &Bound<'_, PyAny>,
     fmt: &str,
     escape: bool,
     out: &mut String,
 ) -> PyResult<bool> {
+    let py = rc.py();
     if crate::filters::is_stock_datetime(value) {
-        return try_native_into(py, value, fmt, true, escape, out);
+        return try_native_into_rc(rc, value, fmt, true, escape, out);
     }
-    if value.get_type().as_ptr() != py.get_type::<PyDate>().as_ptr() {
+    if !std::ptr::eq(
+        crate::render::value::type_ptr(value),
+        py.get_type::<PyDate>().as_ptr().cast(),
+    ) {
         return Ok(false);
     }
     if fmt == "c" {
@@ -899,89 +990,44 @@ pub(crate) fn format_exact_into(
         wd: weekday_mon(y, m, dd),
         iso: iso_for(value, fmt)?,
     };
-    run_program_into(py, fmt, &fields, escape, out)
-}
-
-enum ResolvedFmt<'py> {
-    Borrowed(&'py str),
-    PyStr(Bound<'py, PyString>),
-}
-
-impl<'py> ResolvedFmt<'py> {
-    #[inline]
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::Borrowed(s) => Some(s),
-            Self::PyStr(s) => s.to_str().ok(),
-        }
-    }
-}
-
-/// Resolve the `date`/`time` filter arg to the format string stock
-/// `get_format(arg or default_name)` returns. A custom string (not in
-/// `FORMAT_SETTINGS`) comes back verbatim (stock `getattr` on the locale
-/// format modules misses). An empty/None arg or a `FORMAT_SETTINGS` name is
-/// read through the live `_format_cache` (`filters::get_format`), keyed by
-/// the active language like stock. `Ok(None)` → Python path (non-string
-/// arg, non-string format value, language not readable natively).
-fn resolve_format<'py>(
-    py: Python<'py>,
-    arg: &'py Bound<'py, PyAny>,
-    default_name: &'static str,
-) -> PyResult<Option<ResolvedFmt<'py>>> {
-    let name: &str = if arg.is_none() {
-        default_name
-    } else {
-        // Literal args are SafeStrings (a `str` subclass).
-        let Ok(s) = arg.cast::<PyString>() else {
-            return Ok(None);
-        };
-        let Ok(fmt) = s.to_str() else {
-            return Ok(None);
-        };
-        if fmt.is_empty() {
-            default_name
-        } else if FORMAT_SETTINGS.contains(&fmt) {
-            fmt
-        } else {
-            return Ok(Some(ResolvedFmt::Borrowed(fmt)));
-        }
-    };
-    let Some(lang) = super::get_language(py) else {
-        return Ok(None);
-    };
-    let v = super::get_format(py, name, lang.as_deref(), true)?;
-    let Ok(v) = v.cast_into_exact::<PyString>() else {
-        return Ok(None);
-    };
-    Ok(Some(ResolvedFmt::PyStr(v)))
+    run_program_into_rc(rc, fmt, &fields, escape, out)
 }
 
 /// Terminal-render fast path for `{{ d|date:... }}`.
 pub(crate) fn date_into<'py>(
-    _rc: &mut Rctx<'py>,
+    rc: &mut Rctx<'py>,
     input: &Bound<'py, PyAny>,
     args: &[Bound<'py, PyAny>],
     _ae: Option<bool>,
     escape: bool,
     out: &mut String,
 ) -> PyResult<bool> {
-    let py = input.py();
     if none_or_empty(input)? {
         return Ok(true);
     }
-    let none;
-    let arg = match args.first() {
-        Some(a) => a,
-        None => {
-            none = py.None().into_bound(py);
-            &none
+    let name_opt: Option<&str> = match args.first() {
+        None => Some("DATE_FORMAT"),
+        Some(a) if a.is_none() => Some("DATE_FORMAT"),
+        Some(a) => {
+            let Ok(s) = a.cast::<PyString>() else {
+                return Ok(false);
+            };
+            let Ok(fmt) = s.to_str() else {
+                return Ok(false);
+            };
+            if fmt.is_empty() {
+                Some("DATE_FORMAT")
+            } else if FORMAT_SETTINGS.contains(&fmt) {
+                Some(fmt)
+            } else {
+                return format_exact_into_rc(rc, input, fmt, escape, out);
+            }
         }
     };
-    if let Some(fmt) = resolve_format(py, arg, "DATE_FORMAT")? {
-        if let Some(fmt_str) = fmt.as_str() {
-            if format_exact_into(py, input, fmt_str, escape, out)? {
-                return Ok(true);
+    if let Some(name) = name_opt {
+        if let Some(fmt_obj) = rc.env_format_l10n(name)? {
+            if let Ok(fmt) = fmt_obj.to_str() {
+                return format_exact_into_rc(rc, input, fmt, escape, out);
             }
         }
     }
@@ -990,29 +1036,39 @@ pub(crate) fn date_into<'py>(
 
 /// Terminal-render fast path for `{{ d|time:... }}`.
 pub(crate) fn time_into<'py>(
-    _rc: &mut Rctx<'py>,
+    rc: &mut Rctx<'py>,
     input: &Bound<'py, PyAny>,
     args: &[Bound<'py, PyAny>],
     _ae: Option<bool>,
     escape: bool,
     out: &mut String,
 ) -> PyResult<bool> {
-    let py = input.py();
     if none_or_empty(input)? {
         return Ok(true);
     }
-    let none;
-    let arg = match args.first() {
-        Some(a) => a,
-        None => {
-            none = py.None().into_bound(py);
-            &none
+    let name_opt: Option<&str> = match args.first() {
+        None => Some("TIME_FORMAT"),
+        Some(a) if a.is_none() => Some("TIME_FORMAT"),
+        Some(a) => {
+            let Ok(s) = a.cast::<PyString>() else {
+                return Ok(false);
+            };
+            let Ok(fmt) = s.to_str() else {
+                return Ok(false);
+            };
+            if fmt.is_empty() {
+                Some("TIME_FORMAT")
+            } else if FORMAT_SETTINGS.contains(&fmt) {
+                Some(fmt)
+            } else {
+                return try_native_into_rc(rc, input, fmt, false, escape, out);
+            }
         }
     };
-    if let Some(fmt) = resolve_format(py, arg, "TIME_FORMAT")? {
-        if let Some(fmt_str) = fmt.as_str() {
-            if try_native_into(py, input, fmt_str, false, escape, out)? {
-                return Ok(true);
+    if let Some(name) = name_opt {
+        if let Some(fmt_obj) = rc.env_format_l10n(name)? {
+            if let Ok(fmt) = fmt_obj.to_str() {
+                return try_native_into_rc(rc, input, fmt, false, escape, out);
             }
         }
     }

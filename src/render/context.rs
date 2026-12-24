@@ -80,6 +80,15 @@ impl<'py> SnapVec<'py> {
     }
 
     #[inline]
+    fn last(&self) -> Option<&Bound<'py, PyAny>> {
+        match self {
+            Self::Inline { buf, len } if *len > 0 => buf[*len - 1].as_ref(),
+            Self::Inline { .. } => None,
+            Self::Heap(v) => v.last(),
+        }
+    }
+
+    #[inline]
     fn for_each_rev<R>(
         &self,
         mut f: impl FnMut(&Bound<'py, PyAny>) -> PyResult<Option<R>>,
@@ -105,6 +114,87 @@ impl<'py> SnapVec<'py> {
             }
         }
     }
+}
+
+/// Cached `NUMBER_GROUPING` shape for `EnvCache`.
+#[derive(Clone)]
+pub(crate) enum CachedGrouping {
+    Uniform(usize),
+    Custom(Vec<i64>),
+}
+
+/// Per-render cache of live Django localization/timezone/translation state.
+/// Cleared whenever arbitrary Python code runs (`invalidate_env`), turning
+/// hundreds of per-loop `get_language`/`get_format`/`current_timezone`/
+/// `trans_state` Python lookups into borrowed Rust struct reads.
+#[derive(Default)]
+pub(crate) struct EnvCache {
+    /// Cached `filters::get_language(py)`:
+    /// `None` = uncached, `Some(None)` = unavailable (Python fallback),
+    /// `Some(Some(opt))` = `Some(lang)` or `None` (deactivated).
+    lang: Option<Option<Option<String>>>,
+    /// Cached `filters::trans_state_fast(py)`:
+    /// `None` = uncached, `Some(None)` = unavailable,
+    /// `Some(Some((real, lang)))` = cached snapshot.
+    trans_state: Option<Option<(u8, String)>>,
+    /// Cached `settings.USE_TZ` truthiness.
+    use_tz_setting: Option<Option<bool>>,
+    /// Cached `filters::current_timezone(py)`.
+    current_tz: Option<Option<Py<PyAny>>>,
+    /// Cached `DECIMAL_SEPARATOR` for `use_l10n=true`.
+    decimal_sep_l10n: Option<Option<String>>,
+    /// Cached `(NUMBER_GROUPING, THOUSAND_SEPARATOR)` for `use_l10n=true`:
+    /// `None` = uncached, `Some(None)` = fallback to Python,
+    /// `Some(Some(None))` = `NUMBER_GROUPING == 0`,
+    /// `Some(Some(Some((grouping, sep))))`.
+    grouping_l10n: Option<Option<Option<(CachedGrouping, String)>>>,
+    /// Cached `DATE_FORMAT` / `TIME_FORMAT` / `DATETIME_FORMAT` for `use_l10n=true`.
+    date_fmt: Option<Option<Py<pyo3::types::PyString>>>,
+    time_fmt: Option<Option<Py<pyo3::types::PyString>>>,
+    datetime_fmt: Option<Option<Py<pyo3::types::PyString>>>,
+}
+
+impl EnvCache {
+    #[inline]
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Parse `NUMBER_GROUPING` into `Option<Option<CachedGrouping>>`:
+/// `None` = unsupported shape (Python fallback), `Some(None)` = `0` (no grouping),
+/// `Some(Some(cg))` = grouping intervals.
+#[allow(clippy::option_option)]
+fn parse_cached_grouping(grouping: &Bound<'_, PyAny>) -> Option<Option<CachedGrouping>> {
+    use pyo3::types::{PyInt, PyTuple};
+    if let Ok(i) = grouping.cast_exact::<PyInt>() {
+        let g: i64 = i.extract().ok()?;
+        if g == 0 {
+            return Some(None);
+        }
+        if g > 0 {
+            return Some(Some(CachedGrouping::Uniform(usize::try_from(g).ok()?)));
+        }
+        return Some(Some(CachedGrouping::Custom(vec![g, 0])));
+    }
+    let items: Vec<Bound<'_, PyAny>> = if let Ok(t) = grouping.cast_exact::<PyTuple>() {
+        t.iter().collect()
+    } else if let Ok(l) = grouping.cast_exact::<PyList>() {
+        l.iter().collect()
+    } else {
+        return None;
+    };
+    let mut v = Vec::with_capacity(items.len());
+    for it in items {
+        v.push(it.cast_exact::<PyInt>().ok()?.extract::<i64>().ok()?);
+    }
+    if v.is_empty() {
+        return None;
+    }
+    if v.len() == 2 && v[1] == 0 && v[0] > 0 {
+        return Some(Some(CachedGrouping::Uniform(usize::try_from(v[0]).ok()?)));
+    }
+    Some(Some(CachedGrouping::Custom(v)))
 }
 
 pub struct Rctx<'py> {
@@ -164,6 +254,14 @@ pub struct Rctx<'py> {
     ae_cache: std::cell::Cell<Option<bool>>,
     l10n_cache: std::cell::Cell<Option<Option<bool>>>,
     tz_cache: std::cell::Cell<Option<Option<bool>>>,
+    /// True while `self.dicts` is known to still be `self.ctx.dicts` (no
+    /// Python code holding `context` has run since the last check).
+    dicts_trusted: std::cell::Cell<bool>,
+    /// True when `env` has at least one cached entry (makes `invalidate_env`
+    /// a single 1-byte check when unused).
+    env_populated: std::cell::Cell<bool>,
+    /// Per-render localization/timezone/translation cache.
+    env: std::cell::RefCell<EnvCache>,
 }
 
 /// One active `{% for %}` loop's counter state (0-based index, item count).
@@ -219,6 +317,9 @@ impl<'py> Rctx<'py> {
             ae_cache: std::cell::Cell::new(None),
             l10n_cache: std::cell::Cell::new(None),
             tz_cache: std::cell::Cell::new(None),
+            dicts_trusted: std::cell::Cell::new(is_stock_ctx),
+            env_populated: std::cell::Cell::new(false),
+            env: std::cell::RefCell::new(EnvCache::default()),
         })
     }
 
@@ -246,6 +347,7 @@ impl<'py> Rctx<'py> {
             .getattr(pyo3::intern!(self.py(), "dicts"))?
             .cast_into::<PyList>()?;
         self.snapshot = SnapVec::from_list(&self.dicts)?;
+        self.dicts_trusted.set(self.is_stock_ctx);
         Ok(())
     }
 
@@ -295,6 +397,247 @@ impl<'py> Rctx<'py> {
         self.l10n_cache.set(None);
         self.tz_cache.set(None);
         self.ctx_tmpl_bound.set(false);
+        self.dicts_trusted.set(false);
+        self.invalidate_env();
+    }
+
+    /// Clear the per-render localization/timezone/translation cache after any
+    /// arbitrary Python code runs (callable, custom property/`__str__`,
+    /// bridged tag/filter). Single 1-byte check when empty.
+    #[inline]
+    pub fn invalidate_env(&self) {
+        if self.env_populated.get() {
+            self.env.borrow_mut().clear();
+            self.env_populated.set(false);
+        }
+    }
+
+    /// Populate and read `lang` in `EnvCache`; returns `None` if unavailable.
+    fn ensure_env_lang(&self) -> Option<Option<String>> {
+        if let Some(cached) = self.env.borrow().lang.as_ref() {
+            return cached.clone();
+        }
+        let py = self.py();
+        let val = crate::filters::get_language(py)
+            .map(|lv| lv.as_deref().map(ToString::to_string));
+        self.env.borrow_mut().lang = Some(val.clone());
+        self.env_populated.set(true);
+        val
+    }
+
+    /// Cached `settings.USE_TZ` truthiness.
+    pub(crate) fn env_use_tz_setting(&self) -> PyResult<Option<bool>> {
+        if let Some(cached) = self.env.borrow().use_tz_setting {
+            return Ok(cached);
+        }
+        let py = self.py();
+        let val = match crate::filters::setting(py, "USE_TZ") {
+            Some(v) => Some(v.is_truthy()?),
+            None => None,
+        };
+        self.env.borrow_mut().use_tz_setting = Some(val);
+        self.env_populated.set(true);
+        Ok(val)
+    }
+
+    /// Cached `filters::current_timezone(py)`.
+    pub(crate) fn env_current_tz(&self) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let py = self.py();
+        if let Some(cached) = self.env.borrow().current_tz.as_ref() {
+            return Ok(cached.as_ref().map(|z| z.bind(py).clone()));
+        }
+        let val = crate::filters::current_timezone(py)?;
+        self.env.borrow_mut().current_tz = Some(val.as_ref().map(|z| z.clone().unbind()));
+        self.env_populated.set(true);
+        Ok(val)
+    }
+
+    /// Cached `filters::trans_state_fast(py)` — borrows `(real, &str)` without
+    /// allocating on hit.
+    pub(crate) fn env_with_trans_state<R>(&self, f: impl FnOnce(u8, &str) -> R) -> Option<R> {
+        {
+            let env = self.env.borrow();
+            if let Some(cached) = env.trans_state.as_ref() {
+                return cached.as_ref().map(|(real, lang)| f(*real, lang.as_str()));
+            }
+        }
+        let py = self.py();
+        let computed = crate::filters::trans_state_fast(py).map(|(real, lv)| {
+            let s = if real == 0 {
+                String::new()
+            } else {
+                match lv.as_deref() {
+                    Some(s) => s.to_string(),
+                    None => "\0deactivated".to_string(),
+                }
+            };
+            (real, s)
+        });
+        let res = computed.as_ref().map(|(real, lang)| f(*real, lang.as_str()));
+        self.env.borrow_mut().trans_state = Some(computed);
+        self.env_populated.set(true);
+        res
+    }
+
+    /// Cached `DECIMAL_SEPARATOR` (and optionally `NUMBER_GROUPING` +
+    /// `THOUSAND_SEPARATOR`) for `use_l10n=true`. Borrows `&str` directly from
+    /// `EnvCache` on hit (zero allocations, zero Python calls).
+    pub(crate) fn env_with_num_fmt_l10n<R>(
+        &self,
+        want_grouping: bool,
+        f: impl FnOnce(&str, Option<(&CachedGrouping, &str)>) -> R,
+    ) -> PyResult<Option<R>> {
+        let py = self.py();
+        // Fast hit path: both needed fields already cached.
+        {
+            let env = self.env.borrow();
+            if let Some(dec_opt) = env.decimal_sep_l10n.as_ref() {
+                let Some(dec) = dec_opt.as_deref() else {
+                    return Ok(None);
+                };
+                if !want_grouping {
+                    return Ok(Some(f(dec, None)));
+                }
+                if let Some(grp_opt) = env.grouping_l10n.as_ref() {
+                    let Some(grp_inner) = grp_opt.as_ref() else {
+                        return Ok(None);
+                    };
+                    let g = grp_inner.as_ref().map(|(cg, ts)| (cg, ts.as_str()));
+                    return Ok(Some(f(dec, g)));
+                }
+            }
+        }
+        // Populate missing fields.
+        let Some(lang) = self.ensure_env_lang() else {
+            return Ok(None);
+        };
+        if self.env.borrow().decimal_sep_l10n.is_none() {
+            let sep_obj = crate::filters::get_format(py, "DECIMAL_SEPARATOR", lang.as_deref(), true)?;
+            let dec = sep_obj
+                .cast_exact::<pyo3::types::PyString>()
+                .ok()
+                .and_then(|s| s.to_str().ok().map(ToString::to_string));
+            self.env.borrow_mut().decimal_sep_l10n = Some(dec);
+            self.env_populated.set(true);
+        }
+        if want_grouping && self.env.borrow().grouping_l10n.is_none() {
+            let g_obj = crate::filters::get_format(py, "NUMBER_GROUPING", lang.as_deref(), true)?;
+            let parsed = parse_cached_grouping(&g_obj);
+            let ts_obj = crate::filters::get_format(py, "THOUSAND_SEPARATOR", lang.as_deref(), true)?;
+            let grp = match parsed {
+                None => None,
+                Some(None) => Some(None),
+                Some(Some(cg)) => ts_obj
+                    .cast_exact::<pyo3::types::PyString>()
+                    .ok()
+                    .and_then(|s| s.to_str().ok().map(|ts| Some((cg, ts.to_string())))),
+            };
+            self.env.borrow_mut().grouping_l10n = Some(grp);
+            self.env_populated.set(true);
+        }
+        let env = self.env.borrow();
+        let Some(dec) = env.decimal_sep_l10n.as_ref().and_then(|o| o.as_deref()) else {
+            return Ok(None);
+        };
+        if !want_grouping {
+            return Ok(Some(f(dec, None)));
+        }
+        let Some(grp_inner) = env.grouping_l10n.as_ref().and_then(|o| o.as_ref()) else {
+            return Ok(None);
+        };
+        let g = grp_inner.as_ref().map(|(cg, ts)| (cg, ts.as_str()));
+        Ok(Some(f(dec, g)))
+    }
+
+    /// Cached `(NUMBER_GROUPING, THOUSAND_SEPARATOR)` for `intcomma` (`use_l10n=true`).
+    pub(crate) fn env_with_grouping_l10n<R>(
+        &self,
+        f: impl FnOnce(&CachedGrouping, &str) -> R,
+    ) -> PyResult<Option<R>> {
+        let py = self.py();
+        {
+            let env = self.env.borrow();
+            if let Some(grp_opt) = env.grouping_l10n.as_ref() {
+                return Ok(grp_opt
+                    .as_ref()
+                    .and_then(|inner| inner.as_ref())
+                    .map(|(cg, ts)| f(cg, ts.as_str())));
+            }
+        }
+        let Some(lang) = self.ensure_env_lang() else {
+            return Ok(None);
+        };
+        let g_obj = crate::filters::get_format(py, "NUMBER_GROUPING", lang.as_deref(), true)?;
+        let parsed = parse_cached_grouping(&g_obj);
+        let ts_obj = crate::filters::get_format(py, "THOUSAND_SEPARATOR", lang.as_deref(), true)?;
+        let grp = match parsed {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(cg)) => ts_obj
+                .cast_exact::<pyo3::types::PyString>()
+                .ok()
+                .and_then(|s| s.to_str().ok().map(|ts| Some((cg, ts.to_string())))),
+        };
+        self.env.borrow_mut().grouping_l10n = Some(grp);
+        self.env_populated.set(true);
+        let env = self.env.borrow();
+        Ok(env
+            .grouping_l10n
+            .as_ref()
+            .and_then(|o| o.as_ref())
+            .and_then(|inner| inner.as_ref())
+            .map(|(cg, ts)| f(cg, ts.as_str())))
+    }
+
+    /// Cached `DATE_FORMAT` / `TIME_FORMAT` / `DATETIME_FORMAT` (`use_l10n=true`).
+    /// Returns a cloned `Bound<'py, PyString>` handle (`Py_INCREF`, zero heap
+    /// allocation) after dropping the `RefCell` borrow so callers can freely
+    /// touch `env` again (e.g. `env_with_trans_state`).
+    pub(crate) fn env_format_l10n(
+        &self,
+        name: &str,
+    ) -> PyResult<Option<Bound<'py, pyo3::types::PyString>>> {
+        let py = self.py();
+        let slot_idx = match name {
+            "DATE_FORMAT" => 0,
+            "TIME_FORMAT" => 1,
+            "DATETIME_FORMAT" => 2,
+            _ => {
+                let Some(lang) = self.ensure_env_lang() else {
+                    return Ok(None);
+                };
+                let v = crate::filters::get_format(py, name, lang.as_deref(), true)?;
+                return Ok(v.cast_into_exact::<pyo3::types::PyString>().ok());
+            }
+        };
+        {
+            let env = self.env.borrow();
+            let slot = match slot_idx {
+                0 => &env.date_fmt,
+                1 => &env.time_fmt,
+                _ => &env.datetime_fmt,
+            };
+            if let Some(cached) = slot.as_ref() {
+                return Ok(cached.as_ref().map(|s| s.bind(py).clone()));
+            }
+        }
+        let Some(lang) = self.ensure_env_lang() else {
+            return Ok(None);
+        };
+        let v = crate::filters::get_format(py, name, lang.as_deref(), true)?;
+        let val = v.cast_into_exact::<pyo3::types::PyString>().ok();
+        let stored = val.as_ref().map(|s| s.clone().unbind());
+        {
+            let mut env = self.env.borrow_mut();
+            let slot = match slot_idx {
+                0 => &mut env.date_fmt,
+                1 => &mut env.time_fmt,
+                _ => &mut env.datetime_fmt,
+            };
+            *slot = Some(stored);
+        }
+        self.env_populated.set(true);
+        Ok(val)
     }
 
     #[must_use]
@@ -317,7 +660,7 @@ impl<'py> Rctx<'py> {
         let ctx_dict = self.ctx_dict_ptr;
         self.snapshot.for_each_rev(|d| {
             if d.is_exact_instance_of::<PyDict>()
-                || std::ptr::eq(d.get_type().as_ptr().cast(), ctx_dict)
+                || std::ptr::eq(crate::render::value::type_ptr(d), ctx_dict)
             {
                 // SAFETY: both types are `dict` or a plain subclass of it.
                 let dict = unsafe { d.cast_unchecked::<PyDict>() };
@@ -354,7 +697,7 @@ impl<'py> Rctx<'py> {
         // `None` = layer miss (continue).
         let res = self.snapshot.for_each_rev(|d| {
             if d.is_exact_instance_of::<PyDict>()
-                || std::ptr::eq(d.get_type().as_ptr().cast(), ctx_dict)
+                || std::ptr::eq(crate::render::value::type_ptr(d), ctx_dict)
             {
                 // SAFETY: both types are `dict` or a plain subclass of it.
                 let dict = unsafe { d.cast_unchecked::<PyDict>() };
@@ -391,6 +734,19 @@ impl<'py> Rctx<'py> {
 
     /// `set_item` with a prebuilt (interned) key.
     pub fn set_item_key(&self, key: &Bound<'py, pyo3::types::PyString>, value: &Bound<'py, PyAny>) -> PyResult<()> {
+        if self.dicts_trusted.get() {
+            if let Some(top) = self.snapshot.last() {
+                if top.is_exact_instance_of::<PyDict>()
+                    || std::ptr::eq(crate::render::value::type_ptr(top), self.ctx_dict_ptr)
+                {
+                    // SAFETY: exact `dict` or plain `ContextDict` subclass.
+                    let dict = unsafe { top.cast_unchecked::<PyDict>() };
+                    return dict.set_item(key, value);
+                }
+                return top.set_item(key, value);
+            }
+            return Ok(());
+        }
         let n = self.dicts.len();
         if n > 0 {
             self.dicts.get_item(n - 1)?.set_item(key, value)?;
@@ -421,18 +777,21 @@ impl<'py> Rctx<'py> {
         if !self.is_stock_ctx {
             return Ok(false);
         }
-        let dicts = self
-            .ctx
-            .getattr(pyo3::intern!(py, "dicts"))?
-            .cast_into::<PyList>()?;
-        if dicts.as_ptr() != self.dicts.as_ptr() {
-            return Ok(false);
+        if !self.dicts_trusted.get() {
+            let dicts = self
+                .ctx
+                .getattr(pyo3::intern!(py, "dicts"))?
+                .cast_into::<PyList>()?;
+            if dicts.as_ptr() != self.dicts.as_ptr() {
+                return Ok(false);
+            }
+            self.dicts_trusted.set(true);
         }
         let layer = match d {
             Some(d) => d.clone(),
             None => PyDict::new(py).into_any(),
         };
-        dicts.append(&layer)?;
+        self.dicts.append(&layer)?;
         self.snapshot.push(layer);
         Ok(true)
     }
@@ -447,14 +806,21 @@ impl<'py> Rctx<'py> {
         if !self.is_stock_ctx {
             return Ok(false);
         }
-        let dicts = self
-            .ctx
-            .getattr(pyo3::intern!(py, "dicts"))?
-            .cast_into::<PyList>()?;
-        if dicts.as_ptr() != self.dicts.as_ptr() || dicts.len() < 2 {
+        if !self.dicts_trusted.get() {
+            let dicts = self
+                .ctx
+                .getattr(pyo3::intern!(py, "dicts"))?
+                .cast_into::<PyList>()?;
+            if dicts.as_ptr() != self.dicts.as_ptr() {
+                return Ok(false);
+            }
+            self.dicts_trusted.set(true);
+        }
+        let n = self.dicts.len();
+        if n < 2 {
             return Ok(false);
         }
-        dicts.del_item(dicts.len() - 1)?;
+        self.dicts.del_item(n - 1)?;
         self.snapshot.pop();
         Ok(true)
     }

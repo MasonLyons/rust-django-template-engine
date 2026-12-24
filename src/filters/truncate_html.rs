@@ -363,7 +363,11 @@ fn truncate(toks: &[Tok<'_>], remaining: i64, mode: Mode<'_>, cap: usize) -> Opt
 /// or `SafeString` (both stringify to their own contents).
 fn plain_text<'a>(s: &'a Bound<'_, PyString>) -> PyResult<Option<&'a str>> {
     let py = s.py();
-    if !(s.is_exact_instance_of::<PyString>() || s.get_type().is(helpers(py)?.safe_string.bind(py)))
+    if !(s.is_exact_instance_of::<PyString>()
+        || std::ptr::eq(
+            crate::render::value::type_ptr(s),
+            helpers(py)?.safe_string.as_ptr().cast(),
+        ))
     {
         return Ok(None);
     }

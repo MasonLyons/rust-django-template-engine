@@ -3,7 +3,7 @@
 
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyInt, PyString, PyTuple};
 
 use crate::render::context::Rctx;
 
@@ -21,17 +21,16 @@ fn py_intcomma(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
 
 /// Terminal-render fast path for `{{ n|intcomma }}`.
 pub(crate) fn intcomma_into<'py>(
-    _rc: &mut Rctx<'py>,
+    rc: &mut Rctx<'py>,
     input: &Bound<'py, PyAny>,
     args: &[Bound<'py, PyAny>],
     _ae: Option<bool>,
     escape: bool,
     out: &mut String,
 ) -> PyResult<bool> {
-    let py = input.py();
     if args.is_empty() && input.is_exact_instance_of::<PyInt>() {
         if let Ok(n) = input.extract::<i64>() {
-            return native_intcomma_into(py, n, escape, out);
+            return native_intcomma_into(rc, n, escape, out);
         }
     }
     Ok(false)
@@ -45,7 +44,7 @@ pub(crate) fn intcomma_into<'py>(
 /// `use_l10n` arg, `NUMBER_GROUPING == 0` or an unusual grouping value take
 /// the Python function.
 pub(crate) fn intcomma<'py>(
-    _rc: &mut Rctx<'py>,
+    rc: &mut Rctx<'py>,
     input: &Bound<'py, PyAny>,
     args: &[Bound<'py, PyAny>],
     _ae: Option<bool>,
@@ -53,7 +52,7 @@ pub(crate) fn intcomma<'py>(
     let py = input.py();
     if args.is_empty() && input.is_exact_instance_of::<PyInt>() {
         if let Ok(n) = input.extract::<i64>() {
-            if let Some(s) = native_intcomma(py, n)? {
+            if let Some(s) = native_intcomma(rc, n)? {
                 return Ok(PyString::new(py, &s).into_any());
             }
         }
@@ -77,128 +76,93 @@ impl<'py> AddArgs<'py> for Bound<'py, PyTuple> {
 }
 
 fn native_intcomma_into(
-    py: Python<'_>,
+    rc: &Rctx<'_>,
     n: i64,
     escape: bool,
     out: &mut String,
 ) -> PyResult<bool> {
-    let Some(lang) = super::get_language(py) else {
-        return Ok(false);
-    };
-    let grouping = super::get_format(py, "NUMBER_GROUPING", lang.as_deref(), true)?;
-    let mut uniform_group: Option<usize> = None;
-    let mut intervals: Vec<i64> = Vec::new();
-    if let Ok(g) = grouping.cast_exact::<PyInt>() {
-        let g: i64 = g.extract()?;
-        if g == 0 {
-            return Ok(false);
-        }
-        if g > 0 {
-            uniform_group = usize::try_from(g).ok();
-        } else {
-            intervals = vec![g, 0];
-        }
-    } else if grouping.is_exact_instance_of::<PyTuple>()
-        || grouping.is_exact_instance_of::<PyList>()
-    {
-        for item in grouping.try_iter()? {
-            let item = item?;
-            let Ok(i) = item.cast_exact::<PyInt>() else {
-                return Ok(false);
-            };
-            intervals.push(i.extract()?);
-        }
-        if intervals.is_empty() {
-            return Ok(false);
-        }
-        if intervals.len() == 2 && intervals[1] == 0 && intervals[0] > 0 {
-            uniform_group = usize::try_from(intervals[0]).ok();
-        }
-    } else {
-        return Ok(false);
-    }
-    let sep = super::get_format(py, "THOUSAND_SEPARATOR", lang.as_deref(), true)?;
-    let Ok(sep) = sep.cast_exact::<PyString>() else {
-        return Ok(false);
-    };
-    let sep_str = sep.to_str()?;
-    // Fast path for constant grouping (e.g. 3) + 1-byte ASCII separator.
-    if let Some(group) = uniform_group {
-        if sep_str.len() == 1 && sep_str.is_ascii() {
-            let sep_b = sep_str.as_bytes()[0];
-            let mut buf = [0u8; 40];
-            let mut i = buf.len();
-            let mut v = n.unsigned_abs();
-            let mut cnt = 0usize;
-            if v == 0 {
-                i -= 1;
-                buf[i] = b'0';
-            } else {
-                while v > 0 {
-                    if cnt == group {
-                        i -= 1;
-                        buf[i] = sep_b;
-                        cnt = 0;
-                    }
+    use crate::render::context::CachedGrouping;
+    let res = rc.env_with_grouping_l10n(|cg, sep_str| {
+        if let CachedGrouping::Uniform(group) = *cg {
+            if sep_str.len() == 1 && sep_str.is_ascii() {
+                let sep_b = sep_str.as_bytes()[0];
+                let mut buf = [0u8; 40];
+                let mut i = buf.len();
+                let mut v = n.unsigned_abs();
+                let mut cnt = 0usize;
+                if v == 0 {
                     i -= 1;
-                    buf[i] = b'0' + (v % 10) as u8;
-                    v /= 10;
-                    cnt += 1;
+                    buf[i] = b'0';
+                } else {
+                    while v > 0 {
+                        if cnt == group {
+                            i -= 1;
+                            buf[i] = sep_b;
+                            cnt = 0;
+                        }
+                        i -= 1;
+                        buf[i] = b'0' + (v % 10) as u8;
+                        v /= 10;
+                        cnt += 1;
+                    }
                 }
+                if n < 0 {
+                    i -= 1;
+                    buf[i] = b'-';
+                }
+                // SAFETY: `buf[i..]` contains only ASCII digits, '-', and ASCII `sep_b`.
+                let s = unsafe { std::str::from_utf8_unchecked(&buf[i..]) };
+                if escape && matches!(sep_b, b'&' | b'<' | b'>' | b'"' | b'\'') {
+                    crate::render::value::escape_html_into(s, out);
+                } else {
+                    out.push_str(s);
+                }
+                return;
             }
+        }
+        let mut intervals = match cg {
+            CachedGrouping::Uniform(g) => vec![i64::try_from(*g).unwrap_or(3), 0],
+            CachedGrouping::Custom(v) => v.clone(),
+        };
+        let sep_rev: String = sep_str.chars().rev().collect();
+        let digits = n.unsigned_abs().to_string();
+        let mut active = intervals.remove(0);
+        let mut gd = String::with_capacity(digits.len() * 2);
+        let mut cnt: i64 = 0;
+        for d in digits.chars().rev() {
+            if cnt != 0 && cnt == active {
+                if !intervals.is_empty() {
+                    let next = intervals.remove(0);
+                    if next != 0 {
+                        active = next;
+                    }
+                }
+                gd.push_str(&sep_rev);
+                cnt = 0;
+            }
+            gd.push(d);
+            cnt += 1;
+        }
+        if escape {
+            let mut tmp = String::with_capacity(gd.len() + 1);
             if n < 0 {
-                i -= 1;
-                buf[i] = b'-';
+                tmp.push('-');
             }
-            // SAFETY: `buf[i..]` contains only ASCII digits, '-', and ASCII `sep_b`.
-            let s = unsafe { std::str::from_utf8_unchecked(&buf[i..]) };
-            if escape && matches!(sep_b, b'&' | b'<' | b'>' | b'"' | b'\'') {
-                crate::render::value::escape_html_into(s, out);
-            } else {
-                out.push_str(s);
+            tmp.extend(gd.chars().rev());
+            crate::render::value::escape_html_into(&tmp, out);
+        } else {
+            if n < 0 {
+                out.push('-');
             }
-            return Ok(true);
+            out.extend(gd.chars().rev());
         }
-        intervals = vec![i64::try_from(group).unwrap_or(3), 0];
-    }
-    let sep_rev: String = sep_str.chars().rev().collect();
-    let digits = n.unsigned_abs().to_string();
-    let mut active = intervals.remove(0);
-    let mut gd = String::with_capacity(digits.len() * 2);
-    let mut cnt: i64 = 0;
-    for d in digits.chars().rev() {
-        if cnt != 0 && cnt == active {
-            if !intervals.is_empty() {
-                let next = intervals.remove(0);
-                if next != 0 {
-                    active = next;
-                }
-            }
-            gd.push_str(&sep_rev);
-            cnt = 0;
-        }
-        gd.push(d);
-        cnt += 1;
-    }
-    if escape {
-        let mut tmp = String::with_capacity(gd.len() + 1);
-        if n < 0 {
-            tmp.push('-');
-        }
-        tmp.extend(gd.chars().rev());
-        crate::render::value::escape_html_into(&tmp, out);
-    } else {
-        if n < 0 {
-            out.push('-');
-        }
-        out.extend(gd.chars().rev());
-    }
-    Ok(true)
+    })?;
+    Ok(res.is_some())
 }
 
-fn native_intcomma(py: Python<'_>, n: i64) -> PyResult<Option<String>> {
+fn native_intcomma(rc: &Rctx<'_>, n: i64) -> PyResult<Option<String>> {
     let mut out = String::with_capacity(24);
-    if native_intcomma_into(py, n, false, &mut out)? {
+    if native_intcomma_into(rc, n, false, &mut out)? {
         Ok(Some(out))
     } else {
         Ok(None)

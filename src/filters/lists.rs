@@ -153,7 +153,7 @@ pub(crate) fn join_into<'py>(
     let autoescape = ae.unwrap_or(true);
     let arg = &args[0];
     let str_arg = arg.is_exact_instance_of::<PyString>()
-        || std::ptr::eq(arg.get_type().as_ptr().cast(), rc.safe_string_ptr);
+        || std::ptr::eq(crate::render::value::type_ptr(arg), rc.safe_string_ptr);
     if !(autoescape && str_arg) {
         return Ok(false);
     }
@@ -169,7 +169,10 @@ pub(crate) fn join_into<'py>(
             out.push_str(&sep);
         }
         first = false;
-        if v.get_type().is(safe_string) {
+        if std::ptr::eq(
+            crate::render::value::type_ptr(&v),
+            safe_string.as_ptr().cast(),
+        ) {
             out.push_str(&v.cast::<PyString>()?.to_cow()?);
         } else if let Ok(s) = v.cast_exact::<PyString>() {
             let rs = s.to_cow()?;
@@ -258,7 +261,11 @@ pub(crate) fn join<'py>(
     let arg = &args[0];
     let h = helpers(py)?;
     let safe_string = h.safe_string.bind(py);
-    let str_arg = arg.is_exact_instance_of::<PyString>() || arg.get_type().is(safe_string);
+    let str_arg = arg.is_exact_instance_of::<PyString>()
+        || std::ptr::eq(
+            crate::render::value::type_ptr(arg),
+            safe_string.as_ptr().cast(),
+        );
     if autoescape && str_arg {
         let res = (|| -> PyResult<Option<String>> {
             let sep = conditional_escape_str(arg)?;
@@ -271,7 +278,10 @@ pub(crate) fn join<'py>(
                     out.push_str(&sep);
                 }
                 first = false;
-                if v.get_type().is(safe_string) {
+                if std::ptr::eq(
+            crate::render::value::type_ptr(&v),
+            safe_string.as_ptr().cast(),
+        ) {
                     out.push_str(&v.cast::<PyString>()?.to_cow()?);
                 } else if let Ok(s) = v.cast_exact::<PyString>() {
                     let rs = s.to_cow()?;
