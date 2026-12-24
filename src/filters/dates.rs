@@ -29,6 +29,13 @@ fn none_or_empty(v: &Bound<'_, PyAny>) -> PyResult<bool> {
     if v.is_none() {
         return Ok(true);
     }
+    // Exact `datetime` / `date` / `tz.datetimeobject` are never equal to `""`.
+    if super::is_stock_datetime(v) || v.is_exact_instance_of::<PyDate>() {
+        return Ok(false);
+    }
+    if let Ok(s) = v.cast_exact::<PyString>() {
+        return Ok(s.len()? == 0);
+    }
     v.eq(PyString::new(v.py(), ""))
 }
 
@@ -221,11 +228,46 @@ struct Fields {
 
 /// `value.isoformat()` when `fmt` may use the `c` specifier.
 fn iso_for(value: &Bound<'_, PyAny>, fmt: &str) -> PyResult<Option<String>> {
-    if fmt.contains('c') {
-        Ok(Some(value.call_method0(pyo3::intern!(value.py(), "isoformat"))?.extract()?))
-    } else {
-        Ok(None)
+    use pyo3::types::PyTzInfoAccess;
+    use std::fmt::Write as _;
+    if !fmt.contains('c') {
+        return Ok(None);
     }
+    let py = value.py();
+    if super::is_stock_datetime(value) {
+        if let Ok(dt) = value.cast::<PyDateTime>() {
+            let tz = dt.get_tzinfo();
+            let suffix = match tz {
+                None => Some(""),
+                Some(ref t) if t.is(super::py_utc(py)?) => Some("+00:00"),
+                Some(_) => None,
+            };
+            if let Some(suf) = suffix {
+                let mut s = String::with_capacity(32);
+                let _ = write!(
+                    s,
+                    "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+                    dt.get_year(),
+                    dt.get_month(),
+                    dt.get_day(),
+                    dt.get_hour(),
+                    dt.get_minute(),
+                    dt.get_second(),
+                );
+                let us = dt.get_microsecond();
+                if us != 0 {
+                    let _ = write!(s, ".{us:06}");
+                }
+                s.push_str(suf);
+                return Ok(Some(s));
+            }
+        }
+    }
+    Ok(Some(
+        value
+            .call_method0(pyo3::intern!(py, "isoformat"))?
+            .extract()?,
+    ))
 }
 
 /// Resolve a lazy gettext table into owned strings: `tbl[k]` `str()` for
@@ -624,35 +666,37 @@ fn run_program(py: Python<'_>, fmt: &str, fields: &Fields) -> PyResult<Option<St
 /// read through the live `_format_cache` (`filters::get_format`), keyed by
 /// the active language like stock. `Ok(None)` → Python path (non-string
 /// arg, non-string format value, language not readable natively).
-fn resolve_format(
+fn resolve_format<'a>(
     py: Python<'_>,
-    arg: &Bound<'_, PyAny>,
-    default_name: &str,
-) -> PyResult<Option<String>> {
-    let name: String = if arg.is_none() {
-        default_name.to_string()
+    arg: &'a Bound<'_, PyAny>,
+    default_name: &'static str,
+) -> PyResult<Option<std::borrow::Cow<'a, str>>> {
+    let name: &str = if arg.is_none() {
+        default_name
     } else {
         // Literal args are SafeStrings (a `str` subclass).
         let Ok(s) = arg.cast::<PyString>() else {
             return Ok(None);
         };
-        let fmt: String = s.extract()?;
+        let Ok(fmt) = s.to_str() else {
+            return Ok(None);
+        };
         if fmt.is_empty() {
-            default_name.to_string()
-        } else if FORMAT_SETTINGS.contains(&fmt.as_str()) {
+            default_name
+        } else if FORMAT_SETTINGS.contains(&fmt) {
             fmt
         } else {
-            return Ok(Some(fmt));
+            return Ok(Some(std::borrow::Cow::Borrowed(fmt)));
         }
     };
     let Some(lang) = super::get_language(py) else {
         return Ok(None);
     };
-    let v = super::get_format(py, &name, lang.as_deref(), true)?;
+    let v = super::get_format(py, name, lang.as_deref(), true)?;
     let Ok(v) = v.cast_exact::<PyString>() else {
         return Ok(None);
     };
-    Ok(Some(v.extract()?))
+    Ok(Some(std::borrow::Cow::Owned(v.extract()?)))
 }
 
 /// `date(value, arg=None)`: `formats.date_format` → builtin `format`

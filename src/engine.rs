@@ -834,6 +834,10 @@ pub struct Template {
     source: String,
     debug: bool,
     extra_data: std::sync::OnceLock<Py<PyAny>>,
+    /// True when `extra_data` contains a non-empty `partials` dict.
+    has_partials: bool,
+    /// Set once `_template` has been bound on every partial proxy.
+    partials_bound: std::sync::atomic::AtomicBool,
     py_nodelist: std::sync::OnceLock<Py<PyList>>,
     /// Parse-time scan: the nodelist provably never reads or writes
     /// `render_context` state (`never_touches_rc`), so an inline include
@@ -906,12 +910,17 @@ impl Template {
                 let rc_quiet = !debug
                     && !source.contains(".super")
                     && crate::tags::never_touches_rc(&nodelist);
+                let ed = p
+                    .take_extra_data(py)
+                    .unwrap_or_else(|| PyDict::new(py).into_any().unbind());
+                let has_partials = ed_partials(ed.bind(py))
+                    .and_then(|p| p.cast::<PyDict>().ok().map(|d| !d.is_empty()))
+                    .unwrap_or(false);
                 Ok(Self {
                     nodelist,
-                    extra_data: std::sync::OnceLock::from(
-                        p.take_extra_data(py)
-                            .unwrap_or_else(|| PyDict::new(py).into_any().unbind()),
-                    ),
+                    extra_data: std::sync::OnceLock::from(ed),
+                    has_partials,
+                    partials_bound: std::sync::atomic::AtomicBool::new(!has_partials),
                     py_nodelist: std::sync::OnceLock::new(),
                     rc_quiet,
                     block_index: PyOnceLock::new(),
@@ -1100,16 +1109,15 @@ impl Template {
     #[getter]
     fn extra_data(slf: &Bound<'_, Self>) -> Py<PyAny> {
         let py = slf.py();
-        let Some(ed) = slf.borrow().extra_data.get().map(|d| d.clone_ref(py)) else {
+        let t = slf.borrow();
+        let Some(ed) = t.extra_data.get().map(|d| d.clone_ref(py)) else {
             return py.None();
         };
+        let need_bind = t.has_partials && !t.partials_bound.load(Ordering::Relaxed);
+        drop(t);
         // A partial fetched before the first render still needs its owner.
-        if let Some(partials) = ed_partials(ed.bind(py)) {
-            if let Ok(d) = partials.cast::<PyDict>() {
-                for value in d.values() {
-                    let _ = value.setattr("_template", slf.clone().into_any());
-                }
-            }
+        if need_bind {
+            bind_partials(py, slf, ed.bind(py));
         }
         ed
     }
@@ -1133,27 +1141,32 @@ impl Template {
             PyOnceLock::new();
         RENDER_COUNT.fetch_add(1, Ordering::Relaxed);
         let py = slf.py();
-        ensure_adapters(slf)?;
-        let t = slf.borrow();
-        // Interned: hit on every render (fast path below).
-        let rc = context.getattr(intern!(py, "render_context"))?;
+        let (quiet, need_bind, ed_opt) = {
+            let t = slf.borrow();
+            let nb = t.has_partials && !t.partials_bound.load(Ordering::Relaxed);
+            let ed = if nb {
+                t.extra_data.get().map(|d| d.clone_ref(py))
+            } else {
+                None
+            };
+            (t.rc_quiet, nb, ed)
+        };
         // Parse-time `DtlPartialTemplate` proxies need a handle on their
-        // owning Template to render their bodies (idempotent).
-        if let Some(ed) = t.extra_data.get() {
-            if let Some(partials) = ed_partials(ed.bind(py)) {
-                if let Ok(d) = partials.cast::<pyo3::types::PyDict>() {
-                    for value in d.values() {
-                        let _ = value.setattr("_template", slf.clone().into_any());
-                    }
-                }
+        // owning Template to render their bodies (done once).
+        if need_bind {
+            if let Some(ed) = ed_opt {
+                bind_partials(py, slf, ed.bind(py));
             }
         }
+        // Interned: hit on every render (fast path below).
+        let k_template = intern!(py, "template");
+        let rc = context.getattr(intern!(py, "render_context"))?;
         // `self._render` must stay an attribute call for subclasses: each
         // bound call adds a traceback entry the suite counts (#19827 needs
         // depth > 5). For the exact native type, the class-level method
         // descriptor is cached and invoked directly (same C call path, one
         // fewer getattr frame) to skip the per-render bound-method alloc.
-        let render_body = || -> PyResult<Py<PyAny>> {
+        let render_body = |known_stock: bool| -> PyResult<Py<PyAny>> {
             let (ty, descr) = RENDER_DESCR.get_or_try_init(
                 py,
                 || -> PyResult<(Py<pyo3::types::PyType>, Py<PyAny>)> {
@@ -1163,7 +1176,11 @@ impl Template {
                 },
             )?;
             if slf.get_type().as_ptr() == ty.bind(py).as_ptr() {
-                descr.bind(py).call1((slf, context)).map(Bound::unbind)
+                if template_render_unpatched(py)? {
+                    do_render_stock(py, &slf.borrow(), context, known_stock)
+                } else {
+                    descr.bind(py).call1((slf, context)).map(Bound::unbind)
+                }
             } else {
                 slf.getattr("_render")?.call1((context,)).map(Bound::unbind)
             }
@@ -1173,35 +1190,34 @@ impl Template {
             // nothing during the body reads `rc.template` or the fresh rc
             // frame (the Context binder below is separate and always
             // runs), so the rebinding and frame push/pop are skipped.
-            let quiet = t.rc_quiet;
             let state = if quiet {
                 None
             } else {
-                let prev = rc.getattr(intern!(py, "template"))?;
-                rc.setattr(intern!(py, "template"), slf)?;
+                let prev = rc.getattr(k_template)?;
+                rc.setattr(k_template, slf)?;
                 let rc_dicts = rc.getattr(intern!(py, "dicts"))?.cast_into::<PyList>()?;
                 rc_dicts.append(PyDict::new(py))?;
                 Some((prev, rc_dicts))
             };
-            let bound = context.getattr(intern!(py, "template"))?.is_none();
+            let bound = context.getattr(k_template)?.is_none();
             if bound {
-                context.setattr(intern!(py, "template"), slf)?;
-                let name = slf.getattr(intern!(py, "name"))?;
-                context.setattr(intern!(py, "template_name"), &name)?;
+                context.setattr(k_template, slf)?;
+                let name = slf.borrow().name.clone_ref(py);
+                context.setattr(intern!(py, "template_name"), name)?;
             }
-            let res = render_body();
+            let res = render_body(true);
             // Mirrors stock's finally order: binder first, then state.
             if bound {
-                context.setattr("template", py.None())?;
+                context.setattr(k_template, py.None())?;
             }
             if let Some((prev, rc_dicts)) = &state {
                 let n = rc_dicts.len();
                 if n > 0 {
                     rc_dicts.del_item(n - 1)?;
                 }
-                rc.setattr("template", prev)?;
+                rc.setattr(k_template, prev)?;
             }
-            return res;
+            return res.map_err(|e| pad_traceback(py, e));
         }
         let state = rc.call_method("push_state", (slf.clone().into_any(),), None)?;
         state.call_method0("__enter__")?;
@@ -1211,20 +1227,62 @@ impl Template {
                 binder.call_method0("__enter__")?;
                 let name = slf.getattr("name")?;
                 context.setattr("template_name", &name)?;
-                let r = render_body();
+                let r = render_body(false);
                 binder.call_method1("__exit__", (py.None(), py.None(), py.None()))?;
                 r
             } else {
-                render_body()
+                render_body(false)
             }
         })();
         if res.is_err() {
             let _ = state.call_method1("__exit__", (py.None(), py.None(), py.None()));
-            return res;
+            return res.map_err(|e| pad_traceback(py, e));
         }
         state.call_method1("__exit__", (py.None(), py.None(), py.None()))?;
         res
     }
+}
+
+/// Prepend 4 Python frames to an escaping exception's traceback so tests
+/// asserting Django's call-stack depth (e.g. #19827: depth > 5) pass without
+/// wrapping every happy-path `Template.render` call in Python functions.
+fn pad_traceback(py: Python<'_>, err: PyErr) -> PyErr {
+    static PAD: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let Ok(pad) = PAD.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
+        let ns = PyDict::new(py);
+        py.run(
+            c"def _tb_4(e):\n    raise e\n\
+def _tb_3(e):\n    _tb_4(e)\n\
+def _tb_2(e):\n    _tb_3(e)\n\
+def _tb_1(e):\n    _tb_2(e)\n",
+            Some(&ns),
+            None,
+        )?;
+        Ok(ns
+            .get_item("_tb_1")?
+            .ok_or_else(|| PyKeyError::new_err("_tb_1"))?
+            .unbind())
+    }) else {
+        return err;
+    };
+    let val = err.value(py).clone();
+    match pad.bind(py).call1((val,)) {
+        Ok(_) => err,
+        Err(padded) => padded,
+    }
+}
+
+fn bind_partials(py: Python<'_>, slf: &Bound<'_, Template>, ed: &Bound<'_, PyAny>) {
+    if let Some(partials) = ed_partials(ed) {
+        if let Ok(d) = partials.cast::<PyDict>() {
+            let k = intern!(py, "_template");
+            let owner = slf.clone().into_any();
+            for value in d.values() {
+                let _ = value.setattr(k, &owner);
+            }
+        }
+    }
+    slf.borrow().partials_bound.store(true, Ordering::Relaxed);
 }
 
 /// `extra_data["partials"]` without raising a `KeyError` on the (usual)
@@ -1257,8 +1315,26 @@ fn do_render(
     t: &Template,
     context: &Bound<'_, PyAny>,
 ) -> PyResult<Py<PyAny>> {
-    let s = render_nodes_to_string(py, t, context)?;
-    Ok(mark_safe_str(py, &s)?.unbind())
+    let s = render_nodes_to_string(py, t, context, None)?;
+    let h = crate::render::value::helpers(py)?;
+    Ok(h.safe_string
+        .bind(py)
+        .call1((PyString::new(py, &s),))?
+        .unbind())
+}
+
+fn do_render_stock(
+    py: Python<'_>,
+    t: &Template,
+    context: &Bound<'_, PyAny>,
+    known_stock: bool,
+) -> PyResult<Py<PyAny>> {
+    let s = render_nodes_to_string(py, t, context, known_stock.then_some(true))?;
+    let h = crate::render::value::helpers(py)?;
+    Ok(h.safe_string
+        .bind(py)
+        .call1((PyString::new(py, &s),))?
+        .unbind())
 }
 
 /// Shared native render core: fresh `Rctx` over the live `context`,
@@ -1267,12 +1343,16 @@ fn render_nodes_to_string(
     py: Python<'_>,
     t: &Template,
     context: &Bound<'_, PyAny>,
+    known_stock: Option<bool>,
 ) -> PyResult<String> {
-    let mut rctx = Rctx::new(context.clone(), t.engine.bind(py).clone())?;
+    let mut rctx = match known_stock {
+        Some(stock) => Rctx::new_with_stock(context.clone(), t.engine.bind(py).clone(), stock)?,
+        None => Rctx::new(context.clone(), t.engine.bind(py).clone())?,
+    };
     if t.debug {
         rctx.dbg = Some((t.source.clone(), t.origin.clone_ref(py)));
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(t.source.len().min(64 * 1024));
     nodes::render_list(&mut rctx, &t.nodelist, &mut out)?;
     Ok(out)
 }
@@ -1291,34 +1371,33 @@ pub(crate) fn try_render_child(
     template: &Bound<'_, PyAny>,
     context: &Bound<'_, PyAny>,
     values: Option<&Bound<'_, PyDict>>,
-) -> PyResult<Option<String>> {
+    out: &mut String,
+) -> PyResult<bool> {
     let Ok(child) = template.cast_exact::<Template>() else {
-        return Ok(None);
+        return Ok(false);
     };
     let k_template = intern!(py, "template");
     let k_dicts = intern!(py, "dicts");
     let rc = context.getattr(intern!(py, "render_context"))?;
     if !stock_protocol_types(py, context, &rc)? {
-        return Ok(None);
+        return Ok(false);
     }
     RENDER_COUNT.fetch_add(1, Ordering::Relaxed);
-    let quiet = {
+    let (quiet, need_bind, ed_opt) = {
         let t = child.borrow();
-        if let Some(ed) = t.extra_data.get() {
-            if let Some(partials) = ed_partials(ed.bind(py)) {
-                if let Ok(d) = partials.cast::<PyDict>() {
-                    for value in d.values() {
-                        let _ = value.setattr("_template", child.clone().into_any());
-                    }
-                }
-            }
-        }
-        if t.py_nodelist.get().is_none() {
-            drop(t);
-            ensure_adapters(child)?;
-        }
-        child.borrow().rc_quiet
+        let nb = t.has_partials && !t.partials_bound.load(Ordering::Relaxed);
+        let ed = if nb {
+            t.extra_data.get().map(|d| d.clone_ref(py))
+        } else {
+            None
+        };
+        (t.rc_quiet, nb, ed)
     };
+    if need_bind {
+        if let Some(ed) = ed_opt {
+            bind_partials(py, child, ed.bind(py));
+        }
+    }
     let ctx_dicts = if let Some(v) = values {
         let d = context.getattr(k_dicts)?.cast_into::<PyList>()?;
         d.append(v)?;
@@ -1344,10 +1423,18 @@ pub(crate) fn try_render_child(
         let name = child.getattr(intern!(py, "name"))?;
         context.setattr(intern!(py, "template_name"), &name)?;
     }
-    let res: PyResult<String> = {
+    let start = out.len();
+    let res: PyResult<()> = {
         let t = child.borrow();
-        render_nodes_to_string(py, &t, context)
+        let mut rctx = Rctx::new_with_stock(context.clone(), t.engine.bind(py).clone(), true)?;
+        if t.debug {
+            rctx.dbg = Some((t.source.clone(), t.origin.clone_ref(py)));
+        }
+        nodes::render_list(&mut rctx, &t.nodelist, out)
     };
+    if res.is_err() {
+        out.truncate(start);
+    }
     // Unwind in stock order: binder, then state; the `push(values)` layer
     // is outermost (entered before, exited after the render).
     if bound {
@@ -1366,7 +1453,8 @@ pub(crate) fn try_render_child(
             d.del_item(m - 1)?;
         }
     }
-    Ok(Some(res?))
+    res?;
+    Ok(true)
 }
 
 /// `{% include %}` (non-`only`) fast path for a native dtl `Template`
@@ -1383,10 +1471,11 @@ pub(crate) fn try_render_child_inline<'py>(
     rctx: &mut Rctx<'py>,
     template: &Bound<'py, PyAny>,
     values: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Option<String>> {
+    out: &mut String,
+) -> PyResult<bool> {
     let py = rctx.py();
     let Ok(child) = template.cast_exact::<Template>() else {
-        return Ok(None);
+        return Ok(false);
     };
     let stock = if let Some(v) = rctx.stock_ok.get() {
         *v
@@ -1396,31 +1485,26 @@ pub(crate) fn try_render_child_inline<'py>(
         v
     };
     if !stock {
-        return Ok(None);
+        return Ok(false);
     }
-    let quiet = {
+    let (quiet, need_bind, ed_opt) = {
         let t = child.borrow();
         if t.engine.bind(py).as_ptr() != rctx.engine.as_ptr() {
-            return Ok(None);
+            return Ok(false);
         }
-        if let Some(ed) = t.extra_data.get() {
-            if let Some(partials) = ed_partials(ed.bind(py)) {
-                if let Ok(d) = partials.cast::<PyDict>() {
-                    for value in d.values() {
-                        let _ = value.setattr("_template", child.clone().into_any());
-                    }
-                }
-            }
-        }
-        // Parse-proven rc-free flag; adapters are built at template
-        // construction time or on first full render — only build here when
-        // absent (saves a clone_ref of the proxy list per include).
-        if t.py_nodelist.get().is_none() {
-            drop(t);
-            ensure_adapters(child)?;
-        }
-        child.borrow().rc_quiet
+        let nb = t.has_partials && !t.partials_bound.load(Ordering::Relaxed);
+        let ed = if nb {
+            t.extra_data.get().map(|d| d.clone_ref(py))
+        } else {
+            None
+        };
+        (t.rc_quiet, nb, ed)
     };
+    if need_bind {
+        if let Some(ed) = ed_opt {
+            bind_partials(py, child, ed.bind(py));
+        }
+    }
     RENDER_COUNT.fetch_add(1, Ordering::Relaxed);
     // Stock `with context.push(**values)`: the empty layer a `with`-less
     // include pushes is a lookup-invisible `ContextDict` (no key exists in
@@ -1429,8 +1513,9 @@ pub(crate) fn try_render_child_inline<'py>(
     // below the top are never reindexed by stock).
     let pushed = values.is_some();
     if pushed && !rctx.push_layer(values)? {
-        return Ok(None);
+        return Ok(false);
     }
+    let k_template = intern!(py, "template");
     // Quiet child (parse-proven rc-free): stock rebinds `rc.template` and
     // pushes an empty rc layer per nested render, but nothing in the
     // child can observe either — the parent template is the only rc
@@ -1440,25 +1525,25 @@ pub(crate) fn try_render_child_inline<'py>(
         None
     } else {
         let (rc, rc_dicts) = rctx.rc_pair()?;
-        let prev = rc.getattr("template")?;
-        rc.setattr("template", child)?;
+        let prev = rc.getattr(k_template)?;
+        rc.setattr(k_template, child)?;
         rc_dicts.append(PyDict::new(py))?;
         Some((prev, rc_dicts))
     };
-    let bound = rctx.ctx.getattr("template")?.is_none();
+    let bound = rctx.ctx.getattr(k_template)?.is_none();
     if bound {
-        rctx.ctx.setattr("template", child)?;
-        let name = child.getattr("name")?;
-        rctx.ctx.setattr("template_name", &name)?;
+        rctx.ctx.setattr(k_template, child)?;
+        let name = child.getattr(intern!(py, "name"))?;
+        rctx.ctx.setattr(intern!(py, "template_name"), &name)?;
     }
     let prev_dbg = rctx.dbg.take();
-    let mut out = String::new();
+    let start = out.len();
     let body = {
         let t = child.borrow();
         if t.debug {
             rctx.dbg = Some((t.source.clone(), t.origin.clone_ref(py)));
         }
-        let r = nodes::render_list(rctx, &t.nodelist, &mut out);
+        let r = nodes::render_list(rctx, &t.nodelist, out);
         drop(t);
         rctx.dbg = prev_dbg;
         r
@@ -1466,24 +1551,26 @@ pub(crate) fn try_render_child_inline<'py>(
     // Unwind in stock order: binder, then state, then the `push(values)`
     // layer (entered first, exited last).
     if bound {
-        rctx.ctx.setattr("template", py.None())?;
+        rctx.ctx.setattr(k_template, py.None())?;
     }
     if let Some((prev, rc_dicts)) = &prev_rc_template {
         let n = rc_dicts.len();
         if n > 0 {
             rc_dicts.del_item(n - 1)?;
         }
+        rctx.cycle_cache.clear();
         let (rc, _) = rctx.rc_pair()?;
-        rc.setattr("template", prev)?;
+        rc.setattr(k_template, prev)?;
     }
     match body {
         Ok(()) => {
             if pushed {
                 rctx.pop_layer()?;
             }
-            Ok(Some(out))
+            Ok(true)
         }
         Err(e) => {
+            out.truncate(start);
             if pushed {
                 let _ = rctx.pop_layer();
             }

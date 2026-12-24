@@ -342,8 +342,15 @@ enum CvarLang {
 /// Language from `trans_real._active`'s contextvar: the stored `_Storage`
 /// must be tagged to the current thread (`_CVar._storage()` semantics —
 /// storage merely inherited from another thread stays invisible, exactly
-/// like stock).
+/// like stock). Memoizes `active.to_language()` for stock `DjangoTranslation`
+/// / `NullTranslations` instances (whose language never changes after init).
 fn cvar_language(py: Python<'_>) -> CvarLang {
+    static TRANS_TYPES: PyOnceLock<(Py<pyo3::types::PyType>, Py<pyo3::types::PyType>)> =
+        PyOnceLock::new();
+    type LangMemo = Option<(Py<PyAny>, Option<String>)>;
+    thread_local! {
+        static LAST_LANG: RefCell<LangMemo> = const { RefCell::new(None) };
+    }
     let inner = || -> Option<CvarLang> {
         let cvar = TRANS_ACTIVE.cvar(py)?;
         let Some(active) = local_value(py, &cvar)? else {
@@ -352,11 +359,41 @@ fn cvar_language(py: Python<'_>) -> CvarLang {
         if active.is_none() {
             return Some(CvarLang::Unset);
         }
-        let l = active.call_method0("to_language").ok()?;
-        if l.is_none() {
-            return Some(CvarLang::Lang(None));
+        if let Some(hit) = LAST_LANG.with(|c| {
+            c.borrow()
+                .as_ref()
+                .filter(|(obj, _)| obj.bind(py).is(&active))
+                .map(|(_, lang)| lang.clone())
+        }) {
+            return Some(CvarLang::Lang(hit));
         }
-        Some(CvarLang::Lang(Some(l.extract().ok()?)))
+        let l = active.call_method0(pyo3::intern!(py, "to_language")).ok()?;
+        let lang = if l.is_none() {
+            None
+        } else {
+            Some(l.extract::<String>().ok()?)
+        };
+        if let Ok((dt, nt)) = TRANS_TYPES.get_or_try_init(py, || -> PyResult<_> {
+            let dt = py
+                .import("django.utils.translation.trans_real")?
+                .getattr("DjangoTranslation")?
+                .cast_into::<pyo3::types::PyType>()?
+                .unbind();
+            let nt = py
+                .import("gettext")?
+                .getattr("NullTranslations")?
+                .cast_into::<pyo3::types::PyType>()?
+                .unbind();
+            Ok((dt, nt))
+        }) {
+            let ty = active.get_type();
+            if ty.is(dt.bind(py)) || ty.is(nt.bind(py)) {
+                LAST_LANG.with(|c| {
+                    *c.borrow_mut() = Some((active.clone().unbind(), lang.clone()));
+                });
+            }
+        }
+        Some(CvarLang::Lang(lang))
     };
     inner().unwrap_or(CvarLang::Unknown)
 }
@@ -715,6 +752,16 @@ pub(crate) fn lazy_gettext_str<'py>(
     r.str().map(Some)
 }
 
+// CPython public C APIs for contextvars and thread identity.
+extern "C" {
+    fn PyContextVar_Get(
+        var: *mut pyo3::ffi::PyObject,
+        default_value: *mut pyo3::ffi::PyObject,
+        value: *mut *mut pyo3::ffi::PyObject,
+    ) -> std::ffi::c_int;
+    fn PyThread_get_thread_ident() -> std::ffi::c_ulong;
+}
+
 /// `getattr(local, "value")` for an asgiref `Local` given its backing
 /// contextvar (see `LocalSlot`): `Some(None)` when unset for this thread,
 /// `Some(Some(v))` when set, outer `None` on an unexpected shape. The stored
@@ -726,28 +773,36 @@ pub(crate) fn local_value<'py>(
     py: Python<'py>,
     cvar: &Bound<'py, PyAny>,
 ) -> Option<Option<Bound<'py, PyAny>>> {
-    static GET_IDENT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-    let storage = cvar.call_method1("get", (py.None(),)).ok()?;
+    let mut out: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+    // SAFETY: `cvar` is a live Python object and GIL is held.
+    let rc = unsafe { PyContextVar_Get(cvar.as_ptr(), std::ptr::null_mut(), &raw mut out) };
+    if rc != 0 {
+        let _ = PyErr::fetch(py);
+        return None;
+    }
+    if out.is_null() {
+        return Some(None);
+    }
+    // SAFETY: `PyContextVar_Get` returns a new strong reference when non-null.
+    let storage = unsafe { Bound::from_owned_ptr(py, out) };
     if storage.is_none() {
         return Some(None);
     }
-    let get_ident = GET_IDENT
-        .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
-            Ok(py.import("threading")?.getattr("get_ident")?.unbind())
-        })
+    let ident = u64::try_from(unsafe { PyThread_get_thread_ident() }).ok()?;
+    let tid: u64 = storage
+        .getattr(pyo3::intern!(py, "thread_id"))
         .ok()?
-        .bind(py);
-    let ident = get_ident.call0().ok()?;
-    let tid = storage.getattr("thread_id").ok()?;
-    if !tid.eq(&ident).ok()? {
+        .extract()
+        .ok()?;
+    if tid != ident {
         return Some(None);
     }
     storage
-        .getattr("data")
+        .getattr(pyo3::intern!(py, "data"))
         .ok()?
         .cast_into::<PyDict>()
         .ok()?
-        .get_item("value")
+        .get_item(pyo3::intern!(py, "value"))
         .ok()
 }
 
@@ -811,6 +866,20 @@ pub(crate) fn is_stock_datetime(value: &Bound<'_, PyAny>) -> bool {
 /// `tz = getattr(_active, "value", get_default_timezone())`. The active
 /// zone is read from `timezone._active`'s contextvar (~0.2 µs) instead of
 /// the asgiref `Local.__getattr__` chain (~5 µs).
+/// `datetime.timezone.utc` singleton (cached once per process).
+pub(crate) fn py_utc(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
+    static UTC: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    Ok(UTC
+        .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
+            Ok(py
+                .import("datetime")?
+                .getattr("timezone")?
+                .getattr("utc")?
+                .unbind())
+        })?
+        .bind(py))
+}
+
 pub(crate) fn template_localtime_exact<'py>(
     value: &Bound<'py, PyAny>,
     use_tz: Option<bool>,
@@ -822,9 +891,9 @@ pub(crate) fn template_localtime_exact<'py>(
     }
     let dt = value.cast::<PyDateTime>()?;
     // tzinfo None ⇒ utcoffset() None ⇒ naive ⇒ identity.
-    if dt.get_tzinfo().is_none() {
+    let Some(tzinfo) = dt.get_tzinfo() else {
         return Ok(Some(value.clone()));
-    }
+    };
     let use_tz = match use_tz {
         Some(b) => b,
         None => match setting(py, "USE_TZ") {
@@ -832,10 +901,16 @@ pub(crate) fn template_localtime_exact<'py>(
             None => return Ok(None),
         },
     };
-    if !use_tz || value.call_method0(pyo3::intern!(py, "utcoffset"))?.is_none() {
+    if !use_tz {
         return Ok(Some(value.clone()));
     }
-    if value.get_type().as_ptr() != py.get_type::<PyDateTime>().as_ptr() {
+    let utc = py_utc(py)?;
+    let is_utc = tzinfo.is(utc);
+    if !is_utc && value.call_method0(pyo3::intern!(py, "utcoffset"))?.is_none() {
+        return Ok(Some(value.clone()));
+    }
+    let is_exact_dt = value.get_type().as_ptr() == py.get_type::<PyDateTime>().as_ptr();
+    if !is_exact_dt {
         match value.getattr_opt(pyo3::intern!(py, "convert_to_local_time"))? {
             Some(c) if !c.is_truthy()? => return Ok(Some(value.clone())),
             _ => {}
@@ -844,30 +919,46 @@ pub(crate) fn template_localtime_exact<'py>(
     let Some(tz) = current_timezone(py)? else {
         return Ok(None);
     };
+    // Exact `datetime` already in `datetime.timezone.utc` targeting UTC:
+    // `astimezone(utc)` produces an identical value, so skip the Python call.
+    if is_exact_dt && is_utc && tz.is(utc) {
+        return Ok(Some(value.clone()));
+    }
     Ok(Some(value.call_method1(pyo3::intern!(py, "astimezone"), (tz,))?))
 }
 
 /// `django.utils.timezone.get_current_timezone()` with `_active` read from
 /// its contextvar; `Ok(None)` when that can't be done natively.
 pub(crate) fn current_timezone(py: Python<'_>) -> PyResult<Option<Bound<'_, PyAny>>> {
-    static TZ_MOD: PyOnceLock<Py<PyDict>> = PyOnceLock::new();
+    static TZ_MOD: PyOnceLock<(Py<PyDict>, Py<PyAny>)> = PyOnceLock::new();
     let Some(cvar) = TZ_ACTIVE.cvar(py) else {
         return Ok(None);
     };
     let Some(active) = local_value(py, &cvar) else {
         return Ok(None);
     };
-    // Stock evaluates the `getattr` default eagerly: always call it.
-    let globals = TZ_MOD
-        .get_or_try_init(py, || -> PyResult<Py<PyDict>> {
-            Ok(py.import("django.utils.timezone")?.dict().unbind())
-        })?
-        .bind(py);
-    let Some(gdt) = globals.get_item("get_default_timezone")? else {
+    let (globals, stock_gdt) = TZ_MOD.get_or_try_init(py, || -> PyResult<_> {
+        let m = py.import("django.utils.timezone")?;
+        let gdt = m.getattr("get_default_timezone")?.unbind();
+        Ok((m.dict().unbind(), gdt))
+    })?;
+    let Some(gdt) = globals
+        .bind(py)
+        .get_item(pyo3::intern!(py, "get_default_timezone"))?
+    else {
         return Ok(None);
     };
-    let default = gdt.call0()?;
-    Ok(Some(active.unwrap_or(default)))
+    // Stock evaluates the `getattr` default eagerly, which is only observable
+    // if `get_default_timezone` has been patched/mocked; skip calling the
+    // pure stock `@lru_cache` function when an active timezone is set.
+    if let Some(tz) = active {
+        if gdt.is(stock_gdt.bind(py)) {
+            return Ok(Some(tz));
+        }
+        let _ = gdt.call0()?;
+        return Ok(Some(tz));
+    }
+    Ok(Some(gdt.call0()?))
 }
 
 /// `django.utils.formats.get_format(format_type, lang, use_l10n=use_l10n)`
@@ -884,13 +975,38 @@ pub(crate) fn get_format<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     static FORMATS: PyOnceLock<Py<PyDict>> = PyOnceLock::new();
     static GET_FORMAT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    type KeyCache = Option<(String, Option<String>, Py<pyo3::types::PyTuple>)>;
+    thread_local! {
+        static LAST_KEY: RefCell<KeyCache> = const { RefCell::new(None) };
+    }
     let globals = FORMATS
         .get_or_try_init(py, || -> PyResult<Py<PyDict>> {
             Ok(py.import("django.utils.formats")?.dict().unbind())
         })?
         .bind(py);
-    let key = (format_type, lang).into_pyobject(py)?;
-    if let Some(cache) = globals.get_item("_format_cache")? {
+    let key = LAST_KEY.with(|c| {
+        if let Some((ft, lg, tup)) = c.borrow().as_ref() {
+            if ft == format_type && lg.as_deref() == lang {
+                return Some(tup.bind(py).clone());
+            }
+        }
+        None
+    });
+    let key = match key {
+        Some(k) => k,
+        None => {
+            let k = (PyString::intern(py, format_type), lang).into_pyobject(py)?;
+            LAST_KEY.with(|c| {
+                *c.borrow_mut() = Some((
+                    format_type.to_string(),
+                    lang.map(ToString::to_string),
+                    k.clone().unbind(),
+                ));
+            });
+            k
+        }
+    };
+    if let Some(cache) = globals.get_item(pyo3::intern!(py, "_format_cache"))? {
         if let Ok(cache) = cache.cast::<PyDict>() {
             if let Some(v) = cache.get_item(&key)? {
                 return Ok(v);
@@ -903,7 +1019,7 @@ pub(crate) fn get_format<'py>(
         })?
         .bind(py);
     let kw = PyDict::new(py);
-    kw.set_item("use_l10n", use_l10n)?;
+    kw.set_item(pyo3::intern!(py, "use_l10n"), use_l10n)?;
     f.call((format_type, lang), Some(&kw))
 }
 
@@ -917,7 +1033,7 @@ pub(crate) fn get_format<'py>(
 pub(crate) struct LocalSlot {
     module: &'static str,
     name: &'static str,
-    dict: PyOnceLock<Py<PyDict>>,
+    dict: PyOnceLock<(Py<PyDict>, Py<PyString>)>,
     cached: std::sync::Mutex<Option<(Py<PyAny>, Py<PyAny>)>>,
 }
 
@@ -934,21 +1050,27 @@ impl LocalSlot {
     /// The current cvar; `None` if the global is missing or not shaped like
     /// a contextvar-backed `Local`.
     pub(crate) fn cvar<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyAny>> {
-        let dict = self
+        let (dict, key) = self
             .dict
-            .get_or_try_init(py, || -> PyResult<Py<PyDict>> {
-                Ok(py.import(self.module)?.dict().unbind())
+            .get_or_try_init(py, || -> PyResult<(Py<PyDict>, Py<PyString>)> {
+                Ok((
+                    py.import(self.module)?.dict().unbind(),
+                    PyString::intern(py, self.name).unbind(),
+                ))
             })
-            .ok()?
-            .bind(py);
-        let local = dict.get_item(self.name).ok()??;
+            .ok()?;
+        let local = dict.bind(py).get_item(key.bind(py)).ok()??;
         let mut cached = self.cached.lock().ok()?;
         if let Some((l, c)) = cached.as_ref() {
             if l.bind(py).is(&local) {
                 return Some(c.bind(py).clone());
             }
         }
-        let cvar = local.getattr("_storage").ok()?.getattr("_data").ok()?;
+        let cvar = local
+            .getattr(pyo3::intern!(py, "_storage"))
+            .ok()?
+            .getattr(pyo3::intern!(py, "_data"))
+            .ok()?;
         *cached = Some((local.unbind(), cvar.clone().unbind()));
         Some(cvar)
     }

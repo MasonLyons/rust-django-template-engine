@@ -90,10 +90,27 @@ fn matches_err<T: PyTypeInfo>(py: Python<'_>, e: &PyErr) -> bool {
     e.is_instance_of::<T>(py)
 }
 
-// Not exposed by pyo3-ffi; both are part of CPython's public C API.
+// Not exposed by pyo3-ffi; all three are part of CPython's C API.
 extern "C" {
     static mut PyMethod_Type: pyo3::ffi::PyTypeObject;
     fn PyMethod_Function(m: *mut pyo3::ffi::PyObject) -> *mut pyo3::ffi::PyObject;
+    fn _PyObject_GetDictPtr(obj: *mut pyo3::ffi::PyObject) -> *mut *mut pyo3::ffi::PyObject;
+}
+
+/// True when `obj` is an exact plain Python function whose `__dict__` has
+/// never been allocated (NULL pointer), proving neither
+/// `do_not_call_in_templates` nor `alters_data` is set.
+#[inline]
+fn plain_func_no_dict(obj: &Bound<'_, PyAny>) -> bool {
+    use pyo3::ffi;
+    // SAFETY: type pointer check and CPython dict-pointer read on a live object.
+    unsafe {
+        if ffi::Py_TYPE(obj.as_ptr()) != std::ptr::addr_of_mut!(ffi::PyFunction_Type) {
+            return false;
+        }
+        let dp = _PyObject_GetDictPtr(obj.as_ptr());
+        !dp.is_null() && (*dp).is_null()
+    }
 }
 
 /// For an exact bound method wrapping a plain Python function, the
@@ -144,13 +161,26 @@ pub(crate) fn mark_safe_str<'py>(
     py: Python<'py>,
     s: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let v: Bound<'py, PyAny> = PyString::new(py, s).into_any();
-    mark_safe_bound(&v)
+    helpers(py)?
+        .safe_string
+        .bind(py)
+        .call1((PyString::new(py, s),))
 }
 
 pub(crate) fn is_safe_data(v: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if v.is_exact_instance_of::<PyString>()
+        || v.is_exact_instance_of::<PyInt>()
+        || v.is_exact_instance_of::<PyFloat>()
+        || v.is_none()
+    {
+        return Ok(false);
+    }
     let py = v.py();
-    v.is_instance(helpers(py)?.safe_data.bind(py))
+    let h = helpers(py)?;
+    if v.get_type().as_ptr() == h.safe_string.as_ptr() {
+        return Ok(true);
+    }
+    v.is_instance(h.safe_data.bind(py))
 }
 
 /// VDX instance test via the real class object.
@@ -179,7 +209,44 @@ pub(crate) fn escape_html(s: &str) -> Option<String> {
     dispatch!(Level::baseline(), simd => escape_html_simd(simd, s))
 }
 
+/// Append `escape_html(s)` directly into `out`, avoiding an intermediate
+/// `String` allocation whether escaping is needed or not.
+pub(crate) fn escape_html_into(s: &str, out: &mut String) {
+    dispatch!(Level::baseline(), simd => escape_html_simd_into(simd, s, out));
+}
+
 const ESC_BLOCK: usize = 16;
+
+#[expect(
+    clippy::inline_always,
+    reason = "must inline into the `dispatch!` closure to compile under its SIMD level"
+)]
+#[inline(always)]
+fn escape_html_simd_into<S: Simd>(simd: S, s: &str, out: &mut String) {
+    let bytes = s.as_bytes();
+    let (blocks, tail) = bytes.as_chunks::<ESC_BLOCK>();
+    let first = blocks.iter().position(|b| special_mask(simd, b) != 0);
+    if first.is_none() && !tail.iter().any(|&b| is_html_special(b)) {
+        out.push_str(s);
+        return;
+    }
+    let mut last = 0;
+    for (k, block) in blocks.iter().enumerate().skip(first.unwrap_or(blocks.len())) {
+        let mut m = special_mask(simd, block);
+        while m != 0 {
+            let i = k * ESC_BLOCK + m.trailing_zeros() as usize;
+            push_escaped(out, s, &mut last, i);
+            m &= m - 1;
+        }
+    }
+    let base = blocks.len() * ESC_BLOCK;
+    for (j, &b) in tail.iter().enumerate() {
+        if is_html_special(b) {
+            push_escaped(out, s, &mut last, base + j);
+        }
+    }
+    out.push_str(&s[last..]);
+}
 
 #[expect(
     clippy::inline_always,
@@ -249,20 +316,32 @@ fn push_escaped(out: &mut String, s: &str, last: &mut usize, i: usize) {
 /// port; anything else (lazy `Promise`s, `__html__` objects, subclasses)
 /// runs the stock function.
 pub(crate) fn conditional_escape_str(v: &Bound<'_, PyAny>) -> PyResult<String> {
+    let mut out = String::new();
+    conditional_escape_into(v, &mut out)?;
+    Ok(out)
+}
+
+/// Append `str(conditional_escape(v))` directly into `out`.
+pub(crate) fn conditional_escape_into(v: &Bound<'_, PyAny>, out: &mut String) -> PyResult<()> {
     let py = v.py();
     let h = helpers(py)?;
     if v.get_type().as_ptr() == h.safe_string.bind(py).as_ptr() {
         if let Ok(s) = v.cast::<PyString>() {
             if let Ok(rs) = s.to_str() {
-                return Ok(rs.to_string());
+                out.push_str(rs);
+                return Ok(());
             }
         }
     } else if let Ok(s) = v.cast_exact::<PyString>() {
         if let Ok(rs) = s.to_str() {
-            return Ok(escape_html(rs).unwrap_or_else(|| rs.to_string()));
+            escape_html_into(rs, out);
+            return Ok(());
         }
     }
-    py_str(&h.conditional_escape.bind(py).call1((v,))?)
+    let escaped = h.conditional_escape.bind(py).call1((v,))?;
+    let s = escaped.str()?;
+    out.push_str(&s.to_string_lossy());
+    Ok(())
 }
 
 fn vdx_missing(py: Python<'_>, bit: &str, current: &Bound<'_, PyAny>) -> PyErr {
@@ -324,29 +403,14 @@ fn translate_value<'py>(
     h.gettext_lazy.bind(py).call1((msgid_obj,))
 }
 
-/// Memoized `mark_safe` for parse-time string literals. Stock bakes the
-/// `SafeString` once per `Variable` construction (`base.py:922`); without a
-/// memo, dtl re-wraps the same literal on every evaluation.
-static STR_SAFE: PyOnceLock<Py<PyDict>> = PyOnceLock::new();
-
-fn memo_mark_safe<'py>(py: Python<'py>, s: &str) -> PyResult<Bound<'py, PyAny>> {
-    let cache = STR_SAFE.get_or_try_init(py, || -> PyResult<Py<PyDict>> {
-        Ok(PyDict::new(py).unbind())
-    })?;
-    let key = PyString::new(py, s);
-    let cache = cache.bind(py);
-    if let Some(v) = cache.get_item(&key)? {
-        return Ok(v);
-    }
-    let v = mark_safe_str(py, s)?;
-    cache.set_item(&key, &v)?;
-    Ok(v)
-}
-
 /// Constant value materialization: what `Variable(s).resolve({})` produces.
+/// String literals cache their `SafeString` inline on the AST node (freed
+/// with the `Template`, avoiding any global dictionary leak or hash probe).
 pub(crate) fn const_resolve<'py>(py: Python<'py>, c: &PyConst) -> PyResult<Bound<'py, PyAny>> {
     Ok(match c {
-        PyConst::Str(s) => memo_mark_safe(py, s)?,
+        PyConst::Str(s, cache) => cache.get_or_try_init(py, || {
+            mark_safe_str(py, s).map(Bound::unbind)
+        })?,
         PyConst::Translate(s) => {
             // Variable('_("x")').resolve({}) resolves literal "x" (marked
             // safe) then gettext_lazy(mark_safe("x")).
@@ -769,11 +833,13 @@ fn handle_callable<'py>(
     let py = current.py();
     let func = bound_method_func(current);
     let probe = func.as_ref().unwrap_or(current);
-    if truthy_attr(probe, pyo3::intern!(py, "do_not_call_in_templates")) {
-        return Ok(current.clone());
-    }
-    if truthy_attr(probe, pyo3::intern!(py, "alters_data")) {
-        return rctx.engine.getattr("string_if_invalid");
+    if !plain_func_no_dict(probe) {
+        if truthy_attr(probe, pyo3::intern!(py, "do_not_call_in_templates")) {
+            return Ok(current.clone());
+        }
+        if truthy_attr(probe, pyo3::intern!(py, "alters_data")) {
+            return rctx.engine.getattr(pyo3::intern!(py, "string_if_invalid"));
+        }
     }
     match current.call0() {
         Ok(v) => Ok(v),
@@ -1115,10 +1181,7 @@ fn filter_arg_value<'py>(
     let py = rctx.py();
     Ok(match arg {
         // `if not lookup: arg_vals.append(mark_safe(arg))`
-        FilterArg::Const(PyConst::Str(s)) => memo_mark_safe(py, s)?,
-        FilterArg::Const(PyConst::Translate(s)) => {
-            const_resolve(py, &PyConst::Translate(s.clone()))?
-        }
+        FilterArg::Const(c) => const_resolve(py, c)?,
         FilterArg::Int(i) => bigint_to_native(py, i)?,
         FilterArg::Float(f) => f.into_pyobject(py)?.into_any(),
         FilterArg::Lookup {
@@ -1136,12 +1199,29 @@ fn apply_filter<'py>(
     obj: Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = rctx.py();
-    let func = bf.func.bind(py).clone();
 
-    let mut arg_vals: Vec<Bound<'py, PyAny>> = Vec::with_capacity(bf.args.len());
-    for arg in &bf.args {
-        arg_vals.push(filter_arg_value(rctx, arg)?);
-    }
+    let one: [Bound<'py, PyAny>; 1];
+    let two: [Bound<'py, PyAny>; 2];
+    let many: Vec<Bound<'py, PyAny>>;
+    let arg_vals: &[Bound<'py, PyAny>] = match bf.args.as_slice() {
+        [] => &[],
+        [a0] => {
+            one = [filter_arg_value(rctx, a0)?];
+            &one
+        }
+        [a0, a1] => {
+            two = [filter_arg_value(rctx, a0)?, filter_arg_value(rctx, a1)?];
+            &two
+        }
+        args => {
+            let mut v = Vec::with_capacity(args.len());
+            for arg in args {
+                v.push(filter_arg_value(rctx, arg)?);
+            }
+            many = v;
+            &many
+        }
+    };
 
     // expects_localtime / needs_autoescape per FilterExpression.resolve
     let obj = if bf.expects_localtime {
@@ -1165,8 +1245,17 @@ fn apply_filter<'py>(
         } else {
             None
         };
-        let mut new_obj = nf(rctx, &obj, &arg_vals, ae)?;
-        if bf.is_safe && bf.string_coerced && !input_was_safe && is_safe_data(obj.str()?.as_any())? {
+        let mut new_obj = nf(rctx, &obj, arg_vals, ae)?;
+        if bf.is_safe
+            && bf.string_coerced
+            && !input_was_safe
+            && !(obj.is_exact_instance_of::<PyString>()
+                || obj.is_exact_instance_of::<PyInt>()
+                || obj.is_exact_instance_of::<PyFloat>()
+                || obj.is_exact_instance_of::<PyBool>()
+                || obj.is_none())
+            && is_safe_data(obj.str()?.as_any())?
+        {
             new_obj = mark_safe_bound(&new_obj)?;
         }
         return Ok(if input_was_safe {
@@ -1175,15 +1264,18 @@ fn apply_filter<'py>(
             new_obj
         });
     }
+    let func = bf.func.bind(py);
     let new_obj = if bf.needs_autoescape {
         let kwargs = PyDict::new(py);
-        kwargs.set_item("autoescape", rctx.autoescape()?)?;
-        let mut a = vec![obj];
-        a.extend(arg_vals);
+        kwargs.set_item(pyo3::intern!(py, "autoescape"), rctx.autoescape()?)?;
+        let mut a = Vec::with_capacity(1 + arg_vals.len());
+        a.push(obj);
+        a.extend_from_slice(arg_vals);
         func.call(&PyTuple::new(py, a)?, Some(&kwargs))?
     } else {
-        let mut a = vec![obj];
-        a.extend(arg_vals);
+        let mut a = Vec::with_capacity(1 + arg_vals.len());
+        a.push(obj);
+        a.extend_from_slice(arg_vals);
         func.call(&PyTuple::new(py, a)?, None)?
     };
     Ok(if input_was_safe {
@@ -1202,8 +1294,18 @@ pub(crate) fn render_value_in_context<'py>(
     rctx: &mut Rctx<'py>,
     value: &Bound<'py, PyAny>,
 ) -> PyResult<String> {
+    let mut out = String::new();
+    render_value_in_context_into(rctx, value, &mut out)?;
+    Ok(out)
+}
+
+/// Port of `render_value_in_context(value, context)` appending directly to `out`.
+pub(crate) fn render_value_in_context_into<'py>(
+    rctx: &mut Rctx<'py>,
+    value: &Bound<'py, PyAny>,
+    out: &mut String,
+) -> PyResult<()> {
     let py = rctx.py();
-    let h = helpers(py)?;
     // Fast paths skipping the three Python calls (`template_localtime`
     // touches only datetimes, `localize` returns any str unchanged, and
     // exact str/SafeString escaping below).
@@ -1212,20 +1314,20 @@ pub(crate) fn render_value_in_context<'py>(
     //    five entities (single pass: replacements never re-scan inserted
     //    text); autoescape off → the whole chain is the identity. Lone
     //    surrogates (to_str error) keep the Python path.
-    if value.get_type().as_ptr() == h.safe_string.bind(py).as_ptr() {
+    if std::ptr::eq(value.get_type().as_ptr().cast(), rctx.safe_string_ptr) {
         if let Ok(s) = value.cast::<PyString>() {
-            return Ok(s.to_string_lossy().into_owned());
+            out.push_str(&s.to_string_lossy());
+            return Ok(());
         }
     }
     if let Ok(s) = value.cast_exact::<PyString>() {
         if !rctx.autoescape()? {
-            return Ok(s.to_string_lossy().into_owned());
+            out.push_str(&s.to_string_lossy());
+            return Ok(());
         }
         if let Ok(rs) = s.to_str() {
-            return Ok(match escape_html(rs) {
-                Some(esc) => esc,
-                None => rs.to_string(),
-            });
+            escape_html_into(rs, out);
+            return Ok(());
         }
     }
     // 3) exact int (bool excluded): `template_localtime` passes ints through
@@ -1237,25 +1339,34 @@ pub(crate) fn render_value_in_context<'py>(
         let plain = match rctx.plain_int_str {
             Some(v) => v,
             None => {
-                let v = !h
+                let v = !helpers(py)?
                     .settings
                     .bind(py)
-                    .getattr("USE_THOUSAND_SEPARATOR")?
+                    .getattr(pyo3::intern!(py, "USE_THOUSAND_SEPARATOR"))?
                     .is_truthy()?;
                 rctx.plain_int_str = Some(v);
                 v
             }
         };
         if plain {
-            return Ok(i.str()?.to_string_lossy().into_owned());
+            if let Ok(n) = i.extract::<i64>() {
+                crate::nodes::push_i64(out, n);
+            } else {
+                out.push_str(&i.str()?.to_string_lossy());
+            }
+            return Ok(());
         }
     }
-    let value = match native_render(rctx, value)? {
-        Native::Done(s) => return Ok(s),
+    let value = match native_render_into(rctx, value, out)? {
+        Native::Done => return Ok(()),
         Native::Python => value.clone(),
-        Native::Localtimed(v) => return python_render(rctx, v, true),
+        Native::Localtimed(v) => {
+            out.push_str(&python_render(rctx, v, true)?);
+            return Ok(());
+        }
     };
-    python_render(rctx, value, false)
+    out.push_str(&python_render(rctx, value, false)?);
+    Ok(())
 }
 
 /// `template_localtime(value, use_tz=context.use_tz)`: native for exact
@@ -1304,10 +1415,10 @@ fn python_render<'py>(
     }
 }
 
-/// Outcome of the native `render_value_in_context` attempt.
+/// Outcome of the native `render_value_in_context_into` attempt.
 enum Native<'py> {
-    /// Fully rendered natively.
-    Done(String),
+    /// Fully rendered natively into `out`.
+    Done,
     /// Run the whole stock chain.
     Python,
     /// `template_localtime` already ran (result carried); run the rest.
@@ -1340,13 +1451,13 @@ fn val_types(py: Python<'_>) -> PyResult<&ValTypes> {
 
 /// Autoescape the native output (`conditional_escape` of a plain `str` is
 /// `escape`), or pass it through when autoescape is off.
-fn finish(rctx: &Rctx<'_>, s: String) -> PyResult<String> {
+fn finish_into(rctx: &Rctx<'_>, s: &str, out: &mut String) -> PyResult<()> {
     if rctx.autoescape()? {
-        if let Some(esc) = escape_html(&s) {
-            return Ok(esc);
-        }
+        escape_html_into(s, out);
+    } else {
+        out.push_str(s);
     }
-    Ok(s)
+    Ok(())
 }
 
 /// Native `render_value_in_context` for the common non-`str`/`int` value
@@ -1366,18 +1477,19 @@ fn finish(rctx: &Rctx<'_>, s: String) -> PyResult<String> {
 ///   `template_localtime` and `localize` return it unchanged): `str()`
 ///   then the native escape (`__html__` honoured via `conditional_escape`
 ///   for non-plain `str` results).
-fn native_render<'py>(
+fn native_render_into<'py>(
     rctx: &mut Rctx<'py>,
     value: &Bound<'py, PyAny>,
+    out: &mut String,
 ) -> PyResult<Native<'py>> {
     let py = rctx.py();
     if value.is_none() {
-        return Ok(Native::Done("None".to_string()));
+        out.push_str("None");
+        return Ok(Native::Done);
     }
     if let Ok(b) = value.cast_exact::<PyBool>() {
-        return Ok(Native::Done(
-            if b.is_true() { "True" } else { "False" }.to_string(),
-        ));
+        out.push_str(if b.is_true() { "True" } else { "False" });
+        return Ok(Native::Done);
     }
     let ty = value.get_type();
     let vt = val_types(py)?;
@@ -1389,7 +1501,8 @@ fn native_render<'py>(
         };
         // `localize(value, use_l10n=False)` → `str(value)`.
         if rctx.use_l10n()? == Some(false) {
-            return Ok(Native::Done(s.to_string()));
+            out.push_str(s);
+            return Ok(Native::Done);
         }
         // float: `"e" in str(number).lower()` → Decimal path (Python).
         // Decimal: `str` equals `"{:f}"` exactly when it has no exponent;
@@ -1417,7 +1530,6 @@ fn native_render<'py>(
             Some(rest) => ("-", rest),
             None => ("", s),
         };
-        let mut out = String::with_capacity(s.len() + sep.len());
         out.push_str(sign);
         match digits.split_once('.') {
             Some((int_part, dec_part)) => {
@@ -1429,7 +1541,7 @@ fn native_render<'py>(
             }
             None => out.push_str(digits),
         }
-        return finish(rctx, out).map(Native::Done);
+        return Ok(Native::Done);
     }
     // Stock `tz.datetimeobject` (the `localtime`/`timezone` filters'
     // result) renders exactly like a datetime.
@@ -1461,7 +1573,10 @@ fn native_render<'py>(
             return Ok(Native::Localtimed(v));
         };
         return match crate::filters::dates::format_exact(py, &v, fmt)? {
-            Some(s) => finish(rctx, s).map(Native::Done),
+            Some(s) => {
+                finish_into(rctx, &s, out)?;
+                Ok(Native::Done)
+            }
             None => Ok(Native::Localtimed(v)),
         };
     }
@@ -1486,21 +1601,23 @@ fn native_render<'py>(
         None => value.str()?,
     };
     if !rctx.autoescape()? {
-        return py_str(s.as_any()).map(Native::Done);
+        out.push_str(&s.to_string_lossy());
+        return Ok(Native::Done);
     }
     if s.is_exact_instance_of::<PyString>() {
         if let Ok(rs) = s.to_str() {
-            return Ok(Native::Done(match escape_html(rs) {
-                Some(esc) => esc,
-                None => rs.to_string(),
-            }));
+            escape_html_into(rs, out);
+            return Ok(Native::Done);
         }
     }
     let h = helpers(py)?;
     if s.get_type().is(h.safe_string.bind(py)) {
-        return Ok(Native::Done(s.to_string_lossy().into_owned()));
+        out.push_str(&s.to_string_lossy());
+        return Ok(Native::Done);
     }
-    py_str(&h.conditional_escape.bind(py).call1((s,))?).map(Native::Done)
+    let esc = h.conditional_escape.bind(py).call1((s,))?;
+    out.push_str(&esc.str()?.to_string_lossy());
+    Ok(Native::Done)
 }
 
 pub(crate) fn opt_to_py(py: Python<'_>, v: Option<bool>) -> Py<PyAny> {

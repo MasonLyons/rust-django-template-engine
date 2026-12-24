@@ -16,6 +16,97 @@ use pyo3::types::{PyDict, PyList};
 
 use crate::render::value::helpers;
 
+/// Inline-first snapshot of `context.dicts` layers (zero heap allocation for
+/// typical 1–4 layer stacks, spilling seamlessly to a `Vec` when deeper).
+enum SnapVec<'py> {
+    Inline {
+        buf: [Option<Bound<'py, PyAny>>; 4],
+        len: usize,
+    },
+    Heap(Vec<Bound<'py, PyAny>>),
+}
+
+impl<'py> SnapVec<'py> {
+    fn from_list(dicts: &Bound<'py, PyList>) -> PyResult<Self> {
+        let n = dicts.len();
+        if n <= 4 {
+            let mut buf: [Option<Bound<'py, PyAny>>; 4] = [None, None, None, None];
+            for (i, slot) in buf.iter_mut().take(n).enumerate() {
+                *slot = Some(dicts.get_item(i)?);
+            }
+            Ok(Self::Inline { buf, len: n })
+        } else {
+            let mut v = Vec::with_capacity(n);
+            for i in 0..n {
+                v.push(dicts.get_item(i)?);
+            }
+            Ok(Self::Heap(v))
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, item: Bound<'py, PyAny>) {
+        match self {
+            Self::Inline { buf, len } if *len < 4 => {
+                buf[*len] = Some(item);
+                *len += 1;
+            }
+            Self::Inline { buf, len } => {
+                let mut v = Vec::with_capacity(8);
+                for slot in buf.iter_mut().take(*len) {
+                    if let Some(x) = slot.take() {
+                        v.push(x);
+                    }
+                }
+                v.push(item);
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => v.push(item),
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) {
+        match self {
+            Self::Inline { buf, len } if *len > 0 => {
+                *len -= 1;
+                buf[*len] = None;
+            }
+            Self::Inline { .. } => {}
+            Self::Heap(v) => {
+                v.pop();
+            }
+        }
+    }
+
+    #[inline]
+    fn for_each_rev<R>(
+        &self,
+        mut f: impl FnMut(&Bound<'py, PyAny>) -> PyResult<Option<R>>,
+    ) -> PyResult<Option<R>> {
+        match self {
+            Self::Inline { buf, len } => {
+                for slot in buf[..*len].iter().rev() {
+                    if let Some(d) = slot {
+                        if let Some(r) = f(d)? {
+                            return Ok(Some(r));
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            Self::Heap(v) => {
+                for d in v.iter().rev() {
+                    if let Some(r) = f(d)? {
+                        return Ok(Some(r));
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
 pub struct Rctx<'py> {
     /// The live `django.template.context.Context`.
     pub ctx: Bound<'py, PyAny>,
@@ -33,8 +124,14 @@ pub struct Rctx<'py> {
     /// (see `try_render_child_inline`); first include computes, later ones
     /// reuse. The two objects are fixed for the render's lifetime.
     pub(crate) stock_ok: std::cell::OnceCell<bool>,
+    /// Cached `django.template.context.ContextDict` type pointer.
+    ctx_dict_ptr: *mut pyo3::ffi::PyTypeObject,
+    /// Cached `django.utils.safestring.SafeString` type pointer.
+    pub(crate) safe_string_ptr: *mut pyo3::ffi::PyTypeObject,
+    /// True when `ctx` is an exact `django.template.context.Context`.
+    is_stock_ctx: bool,
     /// Snapshot of `dicts` entries for fast walks; invalidated by push/pop.
-    snapshot: Vec<Bound<'py, PyAny>>,
+    snapshot: SnapVec<'py>,
     /// Debug rendering info of the template owning `nodes` being rendered:
     /// `(source, origin)`; `None` when `engine.debug` is false. Used to port
     /// `Node.render_annotated`'s `template_debug` annotation to Rust nodes.
@@ -48,6 +145,9 @@ pub struct Rctx<'py> {
     /// loops (innermost last), read by rewritten `Node::FlVar` output
     /// nodes. Pushed/popped by `do_for` around its iteration loop.
     pub forstack: Vec<ForState>,
+    /// Per-render cache of `(rc_frame_ptr, state_id, CycleCounter)` for
+    /// `{% cycle %}` / `{% resetcycle %}` (zero alloc when unused).
+    pub(crate) cycle_cache: Vec<(usize, usize, Py<crate::tags::cycle::CycleCounter>)>,
     /// Per-render caches of `context.autoescape` / `use_l10n` / `use_tz`
     /// (read on every variable output). Only `{% autoescape %}` (which
     /// updates the cache itself) and Python code holding the context can
@@ -73,8 +173,23 @@ impl<'py> Rctx<'py> {
         ctx: Bound<'py, PyAny>,
         engine: Bound<'py, PyAny>,
     ) -> PyResult<Self> {
-        let dicts = ctx.getattr("dicts")?.cast_into::<PyList>()?;
-        let snapshot = dicts.iter().collect();
+        let is_stock_ctx = exact_stock_context(ctx.py(), &ctx)?;
+        Self::new_with_stock(ctx, engine, is_stock_ctx)
+    }
+
+    pub fn new_with_stock(
+        ctx: Bound<'py, PyAny>,
+        engine: Bound<'py, PyAny>,
+        is_stock_ctx: bool,
+    ) -> PyResult<Self> {
+        let py = ctx.py();
+        let dicts = ctx
+            .getattr(pyo3::intern!(py, "dicts"))?
+            .cast_into::<PyList>()?;
+        let snapshot = SnapVec::from_list(&dicts)?;
+        let h = helpers(py)?;
+        let ctx_dict_ptr = h.context_dict.as_ptr().cast::<pyo3::ffi::PyTypeObject>();
+        let safe_string_ptr = h.safe_string.as_ptr().cast::<pyo3::ffi::PyTypeObject>();
         Ok(Self {
             ctx,
             engine,
@@ -82,9 +197,13 @@ impl<'py> Rctx<'py> {
             dicts,
             rc: std::cell::RefCell::new(None),
             stock_ok: std::cell::OnceCell::new(),
+            ctx_dict_ptr,
+            safe_string_ptr,
+            is_stock_ctx,
             dbg: None,
             plain_int_str: None,
             forstack: Vec::new(),
+            cycle_cache: Vec::new(),
             ae_cache: std::cell::Cell::new(None),
             l10n_cache: std::cell::Cell::new(None),
             tz_cache: std::cell::Cell::new(None),
@@ -102,7 +221,7 @@ impl<'py> Rctx<'py> {
         let v = !helpers(py)?
             .settings
             .bind(py)
-            .getattr("USE_THOUSAND_SEPARATOR")?
+            .getattr(pyo3::intern!(py, "USE_THOUSAND_SEPARATOR"))?
             .is_truthy()?;
         self.plain_int_str = Some(v);
         Ok(v)
@@ -110,8 +229,11 @@ impl<'py> Rctx<'py> {
 
     /// Re-snapshot after any push/pop so the cached walk sees the new stack.
     pub fn invalidate(&mut self) -> PyResult<()> {
-        self.dicts = self.ctx.getattr("dicts")?.cast_into::<PyList>()?;
-        self.snapshot = self.dicts.iter().collect();
+        self.dicts = self
+            .ctx
+            .getattr(pyo3::intern!(self.py(), "dicts"))?
+            .cast_into::<PyList>()?;
+        self.snapshot = SnapVec::from_list(&self.dicts)?;
         Ok(())
     }
 
@@ -179,21 +301,20 @@ impl<'py> Rctx<'py> {
         &self,
         key: &Bound<'py, pyo3::types::PyString>,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
-        let ctx_dict = helpers(self.py())?.context_dict.as_ptr();
-        for d in self.snapshot.iter().rev() {
-            if d.is_exact_instance_of::<PyDict>() || d.get_type().as_ptr() == ctx_dict {
+        let ctx_dict = self.ctx_dict_ptr;
+        self.snapshot.for_each_rev(|d| {
+            if d.is_exact_instance_of::<PyDict>()
+                || std::ptr::eq(d.get_type().as_ptr().cast(), ctx_dict)
+            {
                 // SAFETY: both types are `dict` or a plain subclass of it.
                 let dict = unsafe { d.cast_unchecked::<PyDict>() };
-                if let Some(v) = dict.get_item(key)? {
-                    return Ok(Some(v));
-                }
-                continue;
+                return dict.get_item(key);
             }
             if d.contains(key)? {
                 return Ok(Some(d.get_item(key)?));
             }
-        }
-        Ok(None)
+            Ok(None)
+        })
     }
     /// Native root `Context.__getitem__`: same snapshot walk as `get_item`,
     /// but a benign miss (or a layer raising one of the five exception
@@ -215,32 +336,34 @@ impl<'py> Rctx<'py> {
                 || crate::filters::is_err::<PyValueError>(py, e)
                 || crate::filters::is_err::<PyIndexError>(py, e)
         };
-        let ctx_dict = helpers(py)?.context_dict.as_ptr();
-        for d in self.snapshot.iter().rev() {
-            // Exact `dict` / `ContextDict` (which overrides no lookup
-            // method): `key in d` + `d[key]` is one dict probe.
-            if d.is_exact_instance_of::<PyDict>() || d.get_type().as_ptr() == ctx_dict {
+        let ctx_dict = self.ctx_dict_ptr;
+        // `Some(Some(v))` = hit, `Some(None)` = benign error (stop walk),
+        // `None` = layer miss (continue).
+        let res = self.snapshot.for_each_rev(|d| {
+            if d.is_exact_instance_of::<PyDict>()
+                || std::ptr::eq(d.get_type().as_ptr().cast(), ctx_dict)
+            {
                 // SAFETY: both types are `dict` or a plain subclass of it.
                 let dict = unsafe { d.cast_unchecked::<PyDict>() };
-                match dict.get_item(key) {
-                    Ok(Some(v)) => return Ok(Some(v)),
-                    Ok(None) => continue,
-                    Err(e) if benign(&e) => return Ok(None),
-                    Err(e) => return Err(e),
-                }
+                return match dict.get_item(key) {
+                    Ok(Some(v)) => Ok(Some(Some(v))),
+                    Ok(None) => Ok(None),
+                    Err(e) if benign(&e) => Ok(Some(None)),
+                    Err(e) => Err(e),
+                };
             }
             match d.contains(key) {
                 Ok(true) => match d.get_item(key) {
-                    Ok(v) => return Ok(Some(v)),
-                    Err(e) if benign(&e) => return Ok(None),
-                    Err(e) => return Err(e),
+                    Ok(v) => Ok(Some(Some(v))),
+                    Err(e) if benign(&e) => Ok(Some(None)),
+                    Err(e) => Err(e),
                 },
-                Ok(false) => {}
-                Err(e) if benign(&e) => return Ok(None),
-                Err(e) => return Err(e),
+                Ok(false) => Ok(None),
+                Err(e) if benign(&e) => Ok(Some(None)),
+                Err(e) => Err(e),
             }
-        }
-        Ok(None)
+        })?;
+        Ok(res.flatten())
     }
 
 
@@ -282,10 +405,13 @@ impl<'py> Rctx<'py> {
     /// use the Python `push` path.
     pub fn push_layer(&mut self, d: Option<&Bound<'py, PyAny>>) -> PyResult<bool> {
         let py = self.py();
-        if !exact_stock_context(py, &self.ctx)? {
+        if !self.is_stock_ctx {
             return Ok(false);
         }
-        let dicts = self.ctx.getattr("dicts")?.cast_into::<PyList>()?;
+        let dicts = self
+            .ctx
+            .getattr(pyo3::intern!(py, "dicts"))?
+            .cast_into::<PyList>()?;
         if dicts.as_ptr() != self.dicts.as_ptr() {
             return Ok(false);
         }
@@ -305,10 +431,13 @@ impl<'py> Rctx<'py> {
     /// stock-equivalent fallback is.
     pub fn pop_layer(&mut self) -> PyResult<bool> {
         let py = self.py();
-        if !exact_stock_context(py, &self.ctx)? {
+        if !self.is_stock_ctx {
             return Ok(false);
         }
-        let dicts = self.ctx.getattr("dicts")?.cast_into::<PyList>()?;
+        let dicts = self
+            .ctx
+            .getattr(pyo3::intern!(py, "dicts"))?
+            .cast_into::<PyList>()?;
         if dicts.as_ptr() != self.dicts.as_ptr() || dicts.len() < 2 {
             return Ok(false);
         }
@@ -336,8 +465,10 @@ impl<'py> Rctx<'py> {
                 return Ok((rc.clone(), rc_dicts.clone()));
             }
         }
-        let rc = self.ctx.getattr("render_context")?;
-        let rc_dicts = rc.getattr("dicts")?.cast_into::<PyList>()?;
+        let rc = self.ctx.getattr(pyo3::intern!(self.py(), "render_context"))?;
+        let rc_dicts = rc
+            .getattr(pyo3::intern!(self.py(), "dicts"))?
+            .cast_into::<PyList>()?;
         let pair = (rc, rc_dicts);
         *self.rc.borrow_mut() = Some(pair.clone());
         Ok(pair)
@@ -392,21 +523,27 @@ impl<'py> Rctx<'py> {
     /// NOTE: `dicts.contains(key)` would compare the key against the layer
     /// *objects* (always False); must walk layers like the snapshot walk.
     pub fn context_has(&self, key: &str) -> PyResult<bool> {
-        for d in self.snapshot.iter().rev() {
-            if d.contains(key)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(self
+            .snapshot
+            .for_each_rev(|d| Ok(d.contains(key)?.then_some(())))?
+            .is_some())
     }
 
     /// Port of `BaseContext.set_upward`: set in the highest layer that
     /// already has `key`, else the top layer.
     pub fn set_upward(&self, key: &str, value: &Bound<'py, PyAny>) -> PyResult<()> {
-        for d in self.snapshot.iter().rev() {
-            if d.contains(key)? {
-                return d.set_item(key, value);
-            }
+        if self
+            .snapshot
+            .for_each_rev(|d| {
+                if d.contains(key)? {
+                    d.set_item(key, value)?;
+                    return Ok(Some(()));
+                }
+                Ok(None)
+            })?
+            .is_some()
+        {
+            return Ok(());
         }
         self.set_item(key, value)
     }

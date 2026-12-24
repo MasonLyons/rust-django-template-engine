@@ -146,17 +146,13 @@ pub(crate) fn extends(
     else {
         return Ok(());
     };
-    let res = do_extends(rctx, p, parent, token_text, *has_filters, var_text.as_deref());
-    match res {
-        Ok(s) => {
-            out.push_str(&s);
-            Ok(())
-        }
-        Err(e) => {
-            annotate(rctx, &e, token);
-            Err(e)
-        }
+    let start = out.len();
+    let res = do_extends(rctx, p, parent, token_text, *has_filters, var_text.as_deref(), out);
+    if let Err(e) = &res {
+        out.truncate(start);
+        annotate(rctx, e, token);
     }
+    res
 }
 
 fn do_extends(
@@ -166,7 +162,8 @@ fn do_extends(
     token_text: &str,
     has_filters: bool,
     var_text: Option<&str>,
-) -> PyResult<String> {
+    out: &mut String,
+) -> PyResult<()> {
     let py = rctx.py();
     let parent = expr_res(rctx, parent_expr)?;
     if !parent.is_truthy()? {
@@ -194,8 +191,8 @@ fn do_extends(
             find_template_extends(rctx, &parent)?
         };
 
-    if let Some(s) = super::blocks::try_extends(rctx, p, &compiled_parent)? {
-        return Ok(s);
+    if super::blocks::try_extends(rctx, p, &compiled_parent, out)? {
+        return Ok(());
     }
     super::blocks::demote_to_stock(rctx)?;
     let block_context = ensure_block_context(rctx)?;
@@ -236,7 +233,8 @@ fn do_extends(
     match compiled_parent.call_method1("_render", (&rctx.ctx,)) {
         Ok(v) => {
             state.call_method1("__exit__", (py.None(), py.None(), py.None()))?;
-            py_str_of(&v)
+            out.push_str(&v.str()?.to_string_lossy());
+            Ok(())
         }
         Err(e) => {
             let _ = state.call_method1("__exit__", (py.None(), py.None(), py.None()));
@@ -309,17 +307,13 @@ pub(crate) fn include(rctx: &mut Rctx<'_>, p: &TagPayload, out: &mut String) -> 
     let TagPayload::Include { token, .. } = p else {
         return Ok(());
     };
-    let res = do_include(rctx, p);
-    match res {
-        Ok(s) => {
-            out.push_str(&s);
-            Ok(())
-        }
-        Err(e) => {
-            annotate(rctx, &e, token);
-            Err(e)
-        }
+    let start = out.len();
+    let res = do_include(rctx, p, out);
+    if let Err(e) = &res {
+        out.truncate(start);
+        annotate(rctx, e, token);
     }
+    res
 }
 
 // Native include-depth guard. Stock dies with `RecursionError` because
@@ -361,10 +355,11 @@ impl Drop for IncludeDepth {
     }
 }
 
-fn do_include(rctx: &mut Rctx<'_>, p: &super::TagPayload) -> PyResult<String> {
+fn do_include(rctx: &mut Rctx<'_>, p: &super::TagPayload, out: &mut String) -> PyResult<()> {
     let TagPayload::Include {
         template: template_expr,
         with,
+        with_keys,
         only,
         state_id,
         origin_name,
@@ -372,26 +367,33 @@ fn do_include(rctx: &mut Rctx<'_>, p: &super::TagPayload) -> PyResult<String> {
         ..
     } = p
     else {
-        return Ok(String::new());
+        return Ok(());
     };
     let _depth = IncludeDepth::enter()?;
     let py = rctx.py();
     // Bare constant-string name (the common case): resolve through the
     // rc cache directly, skipping the expression resolve and the render
     // quacks probe; the name tuple is built once per tag.
-    if let Some(cached) =
-        const_name_fast(rctx, template_expr, const_name, *state_id, *only, with.is_empty())?
-    {
-        return Ok(cached);
+    if const_name_fast(
+        rctx,
+        template_expr,
+        const_name,
+        *state_id,
+        *only,
+        with,
+        with_keys,
+        out,
+    )? {
+        return Ok(());
     }
     let mut template = expr_res(rctx, template_expr)?;
     // Native dtl Templates need neither the `render` quacks probe nor the
     // `hasattr("template")` backend unwrap (they have no `.template`
     // attribute; the inline render below bypasses `Template.render`).
-    let native = template.cast_exact::<crate::engine::Template>().is_ok();
+    let mut native = template.cast_exact::<crate::engine::Template>().is_ok();
     let quacks = native
         || template
-            .getattr("render")
+            .getattr(pyo3::intern!(py, "render"))
             .map(|r| r.is_callable())
             .unwrap_or(false);
     if !quacks {
@@ -429,44 +431,44 @@ fn do_include(rctx: &mut Rctx<'_>, p: &super::TagPayload) -> PyResult<String> {
             name = PyTuple::new(py, items)?.into_any();
         }
         template = select_cached_template(rctx, *state_id, &name)?;
-    } else if !native && template.hasattr("template")? {
+        native = template.cast_exact::<crate::engine::Template>().is_ok();
+    } else if !native && template.hasattr(pyo3::intern!(py, "template"))? {
         // Use the base.Template of a backends.django.Template.
-        template = template.getattr("template")?;
+        template = template.getattr(pyo3::intern!(py, "template"))?;
+        native = template.cast_exact::<crate::engine::Template>().is_ok();
     }
-    let values = build_include_values(rctx, with)?;
+    let values = build_include_values(rctx, with, with_keys)?;
     if *only {
         let seed: Bound<'_, PyAny> = match &values {
             Some(v) => v.clone().into_any(),
             None => PyDict::new(py).into_any(),
         };
         let new_ctx = rctx.new_context(&seed)?;
-        if let Some(s) = crate::engine::try_render_child(py, &template, &new_ctx, None)? {
-            return Ok(s);
+        if crate::engine::try_render_child(py, &template, &new_ctx, None, out)? {
+            return Ok(());
         }
         let v = template.call_method1("render", (&new_ctx,))?;
-        return py_str_of(&v);
+        out.push_str(&v.str()?.to_string_lossy());
+        return Ok(());
     }
-    if native {
-        if let Some(s) = crate::engine::try_render_child_inline(
+    if native
+        && crate::engine::try_render_child_inline(
             rctx,
             &template,
             values.as_ref().map(Bound::as_any),
-        )? {
-            return Ok(s);
-        }
-    }
-    if let Some(s) =
-        crate::engine::try_render_child(py, &template, &rctx.ctx, values.as_ref())?
+            out,
+        )?
     {
-        return Ok(s);
+        return Ok(());
     }
-    let mut result = String::new();
+    if crate::engine::try_render_child(py, &template, &rctx.ctx, values.as_ref(), out)? {
+        return Ok(());
+    }
     with_scoped(rctx, &values.map(Bound::into_any), |rctx| {
         let v = template.call_method1("render", (&rctx.ctx,))?;
-        result = py_str_of(&v)?;
+        out.push_str(&v.str()?.to_string_lossy());
         Ok(())
-    })?;
-    Ok(result)
+    })
 }
 
 /// `select_cached_template`: rc-cache lookup + miss-fill (stock
@@ -504,37 +506,40 @@ fn select_cached_template<'py>(
 /// tuple is allocated once per tag. `Ok(None)` = not constant, caller
 /// takes the generic path. Constant errors (missing template) raise on
 /// every render here, matching stock resolving the constant each time.
+#[allow(clippy::too_many_arguments)]
 fn const_name_fast(
     rctx: &mut Rctx<'_>,
     template_expr: &super::Expr,
     slot: &std::sync::OnceLock<Option<pyo3::Py<pyo3::types::PyTuple>>>,
     state_id: usize,
     only: bool,
-    with_empty: bool,
-) -> PyResult<Option<String>> {
-    if only || !with_empty {
-        return Ok(None);
+    with: &[(String, super::Expr)],
+    with_keys: &[Py<PyString>],
+    out: &mut String,
+) -> PyResult<bool> {
+    if only {
+        return Ok(false);
     }
     if template_expr.fe.is_var
         || !template_expr.fe.filters.is_empty()
         || !template_expr.filters.is_empty()
     {
-        return Ok(None);
+        return Ok(false);
     }
     let name = match &template_expr.fe.var {
-        crate::varparse::VarPart::Const(crate::varparse::PyConst::Str(s)) => s.as_str(),
-        _ => return Ok(None),
+        crate::varparse::VarPart::Const(crate::varparse::PyConst::Str(s, _)) => s.as_str(),
+        _ => return Ok(false),
     };
     // Empty string: stock takes the falsy-name path (empty tuple -> a
     // different TemplateDoesNotExist message). Relative names need the
     // origin-dependent `construct_relative_path`.
     if name.is_empty() || name.starts_with("./") || name.starts_with("../") {
-        return Ok(None);
+        return Ok(false);
     }
     let py = rctx.py();
     let name_b = match slot.get() {
         Some(Some(t)) => t.bind(py).clone().into_any(),
-        Some(None) => return Ok(None),
+        Some(None) => return Ok(false),
         None => {
             match PyTuple::new(py, [PyString::new(py, name)]).map(Bound::unbind) {
                 Ok(t) => {
@@ -549,20 +554,28 @@ fn const_name_fast(
         }
     };
     let template = select_cached_template(rctx, state_id, &name_b)?;
-    // Cache hits are usually native dtl Templates: route the same inline
-    // path object-named includes get (the old `native` probe was computed
-    // from the string expr result, so string includes always paid a
-    // fresh `Rctx::new` in `try_render_child`).
-    if template.cast_exact::<crate::engine::Template>().is_ok() {
-        if let Some(s) = crate::engine::try_render_child_inline(rctx, &template, None)? {
-            return Ok(Some(s));
-        }
+    let values = build_include_values(rctx, with, with_keys)?;
+    // Cache hits are usually native dtl Templates: route through the inline
+    // path so both plain and `with`-parameterized includes reuse `rctx`.
+    if template.cast_exact::<crate::engine::Template>().is_ok()
+        && crate::engine::try_render_child_inline(
+            rctx,
+            &template,
+            values.as_ref().map(Bound::as_any),
+            out,
+        )?
+    {
+        return Ok(true);
     }
-    if let Some(s) = crate::engine::try_render_child(rctx.py(), &template, &rctx.ctx, None)? {
-        return Ok(Some(s));
+    if crate::engine::try_render_child(rctx.py(), &template, &rctx.ctx, values.as_ref(), out)? {
+        return Ok(true);
     }
-    let v = template.call_method1("render", (&rctx.ctx,))?;
-    py_str_of(&v).map(Some)
+    with_scoped(rctx, &values.map(Bound::into_any), |rctx| {
+        let v = template.call_method1("render", (&rctx.ctx,))?;
+        out.push_str(&v.str()?.to_string_lossy());
+        Ok(())
+    })?;
+    Ok(true)
 }
 
 /// Evaluate the `{% include %}` `with` pairs into a dict; `None` when
@@ -570,14 +583,15 @@ fn const_name_fast(
 fn build_include_values<'py>(
     rctx: &mut Rctx<'py>,
     with: &[(String, super::Expr)],
+    with_keys: &[Py<PyString>],
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
     if with.is_empty() {
         return Ok(None);
     }
     let py = rctx.py();
     let dict = PyDict::new(py);
-    for (k, e) in with {
-        dict.set_item(k, expr_res(rctx, e)?)?;
+    for (k, (_, e)) in with_keys.iter().zip(with.iter()) {
+        dict.set_item(k.bind(py), expr_res(rctx, e)?)?;
     }
     Ok(Some(dict))
 }
@@ -600,21 +614,13 @@ pub(crate) fn partial_def(
     if !*inline {
         return Ok(());
     }
-    let res = (|| -> PyResult<String> {
-        let mut buf = String::new();
-        crate::nodes::render_list(rctx, body, &mut buf)?;
-        Ok(buf)
-    })();
-    match res {
-        Ok(s) => {
-            out.push_str(&s);
-            Ok(())
-        }
-        Err(e) => {
-            annotate(rctx, &e, token);
-            Err(e)
-        }
+    let start = out.len();
+    let res = crate::nodes::render_list(rctx, body, out);
+    if let Err(e) = &res {
+        out.truncate(start);
+        annotate(rctx, e, token);
     }
+    res
 }
 
 /// `PartialNode.render`.

@@ -242,9 +242,18 @@ pub(crate) fn include(py: Python<'_>, p: &mut Parser<'_>, token: &Token) -> Res 
     let origin_name = origin_template_name(p, py)?;
     bits[1] = construct_relative(py, origin_name.as_deref(), &bits[1], Some(true))?;
     let template = expr(compile(p, py, &bits[1])?);
+    let with: Vec<(String, super::Expr)> = with_kwargs
+        .into_iter()
+        .map(|(k, c)| (k, expr(c)))
+        .collect();
+    let with_keys = with
+        .iter()
+        .map(|(k, _)| pyo3::types::PyString::intern(py, k).unbind())
+        .collect();
     Ok(TagPayload::Include {
         template,
-        with: with_kwargs.into_iter().map(|(k, c)| (k, expr(c))).collect(),
+        with,
+        with_keys,
         only,
         state_id: next_state_id(),
         origin_name,
@@ -498,8 +507,15 @@ pub(crate) fn with_tag(py: Python<'_>, p: &mut Parser<'_>, token: &Token) -> Res
     }
     let body = p.parse(py, &["endwith"])?;
     p.delete_first_token();
+    let values: Vec<(String, super::Expr)> =
+        extra.into_iter().map(|(k, c)| (k, expr(c))).collect();
+    let keys = values
+        .iter()
+        .map(|(k, _)| pyo3::types::PyString::intern(py, k).unbind())
+        .collect();
     Ok(TagPayload::With {
-        values: extra.into_iter().map(|(k, c)| (k, expr(c))).collect(),
+        values,
+        keys,
         body,
         token: token.clone(),
     })

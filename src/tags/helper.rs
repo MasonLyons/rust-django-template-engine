@@ -303,27 +303,56 @@ fn call_func<'py>(
     kwargs: &[(Py<PyString>, Expr)],
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = rctx.py();
-    let mut resolved: Vec<Bound<'py, PyAny>> =
-        Vec::with_capacity(args.len() + usize::from(spec.takes_context));
-    if spec.takes_context {
-        resolved.push(rctx.ctx.clone());
-    }
-    for a in args {
-        resolved.push(expr_res(rctx, a)?);
-    }
-    let kw = if kwargs.is_empty() {
-        None
+    let func = spec.func.bind(py);
+    let out = if kwargs.is_empty() {
+        match (spec.takes_context, args) {
+            (false, []) => func.call0(),
+            (true, []) => func.call1((&rctx.ctx,)),
+            (false, [a0]) => {
+                let v0 = expr_res(rctx, a0)?;
+                func.call1((v0,))
+            }
+            (true, [a0]) => {
+                let v0 = expr_res(rctx, a0)?;
+                func.call1((&rctx.ctx, v0))
+            }
+            (false, [a0, a1]) => {
+                let v0 = expr_res(rctx, a0)?;
+                let v1 = expr_res(rctx, a1)?;
+                func.call1((v0, v1))
+            }
+            (true, [a0, a1]) => {
+                let v0 = expr_res(rctx, a0)?;
+                let v1 = expr_res(rctx, a1)?;
+                func.call1((&rctx.ctx, v0, v1))
+            }
+            _ => {
+                let mut resolved: Vec<Bound<'py, PyAny>> =
+                    Vec::with_capacity(args.len() + usize::from(spec.takes_context));
+                if spec.takes_context {
+                    resolved.push(rctx.ctx.clone());
+                }
+                for a in args {
+                    resolved.push(expr_res(rctx, a)?);
+                }
+                func.call1(PyTuple::new(py, resolved)?)
+            }
+        }
     } else {
+        let mut resolved: Vec<Bound<'py, PyAny>> =
+            Vec::with_capacity(args.len() + usize::from(spec.takes_context));
+        if spec.takes_context {
+            resolved.push(rctx.ctx.clone());
+        }
+        for a in args {
+            resolved.push(expr_res(rctx, a)?);
+        }
         let d = PyDict::new(py);
         for (k, e) in kwargs {
             d.set_item(k.bind(py), expr_res(rctx, e)?)?;
         }
-        Some(d)
+        func.call(PyTuple::new(py, resolved)?, Some(&d))
     };
-    let out = spec
-        .func
-        .bind(py)
-        .call(PyTuple::new(py, resolved)?, kw.as_ref());
     if spec.takes_context {
         // The function holds the live context and may assign its flags.
         rctx.invalidate_flags();
@@ -350,7 +379,7 @@ pub(crate) fn simple(rctx: &mut Rctx<'_>, p: &TagPayload, out: &mut String) -> P
             return Ok(());
         }
         if rctx.autoescape()? {
-            out.push_str(&value::conditional_escape_str(&output)?);
+            value::conditional_escape_into(&output, out)?;
         } else {
             out.push_str(&output.str()?.to_string_lossy());
         }
@@ -414,8 +443,7 @@ fn do_inclusion(
             None => new_ctx.set_item(k_csrf, tok)?,
         }
     }
-    if let Some(s) = crate::engine::try_render_child(py, &t, &new_ctx, None)? {
-        out.push_str(&s);
+    if crate::engine::try_render_child(py, &t, &new_ctx, None, out)? {
         return Ok(());
     }
     let v = t.call_method1("render", (&new_ctx,))?;

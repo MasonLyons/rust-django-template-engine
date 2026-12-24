@@ -135,6 +135,8 @@ pub enum TagPayload {
     },
     With {
         values: Vec<(String, Expr)>,
+        /// Pre-interned keys matching `values`.
+        keys: Vec<pyo3::Py<pyo3::types::PyString>>,
         body: NodeList,
         token: Token,
     },
@@ -162,6 +164,8 @@ pub enum TagPayload {
     Include {
         template: Expr,
         with: Vec<(String, Expr)>,
+        /// Pre-interned keys matching `with`.
+        with_keys: Vec<pyo3::Py<pyo3::types::PyString>>,
         only: bool,
         state_id: usize,
         /// Token origin's `template_name` captured at parse (stock
@@ -869,9 +873,13 @@ pub(crate) fn adapter_for_id<'py>(
     rctx: &Rctx<'py>,
     id: usize,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let py = rctx.py();
     let rc = rctx.render_context()?;
-    let cur = rc.getattr("template")?;
-    let Some(map) = cur.getattr("_dtl_node_by_id").ok() else {
+    let cur = rc.getattr(pyo3::intern!(py, "template"))?;
+    if let Ok(t) = cur.cast_exact::<crate::engine::Template>() {
+        crate::engine::ensure_adapters(t)?;
+    }
+    let Ok(map) = cur.getattr(pyo3::intern!(py, "_dtl_node_by_id")) else {
         return Ok(None);
     };
     if map.is_none() {

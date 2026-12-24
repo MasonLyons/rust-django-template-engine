@@ -333,11 +333,10 @@ pub(super) fn number_format(
         Some(r) => ("-", r),
         None => ("", number),
     };
-    let (int_part, mut dec_part) = match body.split_once('.') {
-        Some((i, d)) => (i, d[..d.len().min(decimal_pos)].to_string()),
-        None => (body, String::new()),
+    let (int_part, dec_slice) = match body.split_once('.') {
+        Some((i, d)) => (i, &d[..d.len().min(decimal_pos)]),
+        None => (body, ""),
     };
-    dec_part.extend(std::iter::repeat_n('0', decimal_pos - dec_part.len()));
     let mut out = String::with_capacity(number.len() + 16);
     out.push_str(sign);
     match grouping {
@@ -364,9 +363,13 @@ pub(super) fn number_format(
         }
         None => out.push_str(int_part),
     }
-    if !dec_part.is_empty() {
+    if decimal_pos > 0 {
         out.push_str(decimal_sep);
-        out.push_str(&dec_part);
+        out.push_str(dec_slice);
+        let pad = decimal_pos - dec_slice.len();
+        if pad > 0 {
+            out.extend(std::iter::repeat_n('0', pad));
+        }
     }
     Ok(Some(out))
 }
@@ -382,9 +385,10 @@ fn fast<'py>(
     };
     // `input_val = str(text)`: the exact str (or SafeString, whose `__str__`
     // returns itself) is its own `str`; numbers stringify natively.
-    let (input_val, text): (Bound<'py, PyAny>, String) =
+    let owned_str: Bound<'py, PyString>;
+    let (input_val, text): (Bound<'py, PyAny>, &str) =
         if input.is_exact_instance_of::<PyString>()
-            || input.get_type().is(helpers(py)?.safe_string.bind(py))
+            || std::ptr::eq(input.get_type().as_ptr().cast(), rc.safe_string_ptr)
         {
             let Ok(s) = input.cast::<PyString>()?.to_str() else {
                 return Ok(None);
@@ -393,18 +397,20 @@ fn fast<'py>(
                 // Decimal("") and float("") both fail → "".
                 return Ok(Some(PyString::new(py, "").into_any()));
             }
-            (input.clone(), s.to_string())
+            (input.clone(), s)
         } else if input.is_exact_instance_of::<PyInt>()
             || input.is_exact_instance_of::<PyFloat>()
             || input.get_type().is(ff(py)?.decimal.bind(py))
         {
-            let s = input.str()?;
-            let t = s.to_str()?.to_string();
-            (s.into_any(), t)
+            owned_str = input.str()?;
+            let Ok(t) = owned_str.to_str() else {
+                return Ok(None);
+            };
+            (owned_str.clone().into_any(), t)
         } else {
             return Ok(None);
         };
-    let Some(d) = parse_decimal(&text) else {
+    let Some(d) = parse_decimal(text) else {
         return Ok(None);
     };
     if len_i64(d.coef.len()) + d.exp.abs() > 200 {

@@ -1,10 +1,10 @@
 //! List filters of `django.template.defaultfilters` (native ports).
 
 use pyo3::prelude::*;
-use pyo3::types::{PyInt, PyList, PyString};
+use pyo3::types::{PyInt, PyList, PyString, PyTuple};
 
 use crate::render::context::Rctx;
-use crate::render::value::{conditional_escape_str, escape_html, helpers, mark_safe_str};
+use crate::render::value::{conditional_escape_str, escape_html_into, helpers, mark_safe_str};
 
 use super::{is_err, is_ie, is_te, is_ve, utils};
 
@@ -166,8 +166,7 @@ pub(crate) fn join<'py>(
             let mut out = String::new();
             let mut first = true;
             let mut bad = false;
-            for item in input.try_iter()? {
-                let v = item?;
+            let mut push_item = |v: Bound<'py, PyAny>| -> PyResult<()> {
                 if !first {
                     out.push_str(&sep);
                 }
@@ -176,18 +175,33 @@ pub(crate) fn join<'py>(
                     out.push_str(&v.cast::<PyString>()?.to_cow()?);
                 } else if let Ok(s) = v.cast_exact::<PyString>() {
                     let rs = s.to_cow()?;
-                    match escape_html(&rs) {
-                        Some(e) => out.push_str(&e),
-                        None => out.push_str(&rs),
+                    escape_html_into(&rs, &mut out);
+                } else if let Ok(i) = v.cast_exact::<PyInt>() {
+                    if let Ok(n) = i.extract::<i64>() {
+                        crate::nodes::push_i64(&mut out, n);
+                    } else {
+                        out.push_str(&i.str()?.to_cow()?);
                     }
-                } else if v.is_exact_instance_of::<PyInt>() {
-                    out.push_str(&v.str()?.to_cow()?);
                 } else {
                     let e = ce.call1((v,))?;
                     match e.cast::<PyString>() {
                         Ok(s) => out.push_str(&s.to_cow()?),
                         Err(_) => bad = true,
                     }
+                }
+                Ok(())
+            };
+            if let Ok(list) = input.cast_exact::<PyList>() {
+                for i in 0..list.len() {
+                    push_item(list.get_item(i)?)?;
+                }
+            } else if let Ok(tup) = input.cast_exact::<PyTuple>() {
+                for i in 0..tup.len() {
+                    push_item(tup.get_item(i)?)?;
+                }
+            } else {
+                for item in input.try_iter()? {
+                    push_item(item?)?;
                 }
             }
             Ok((!bad).then_some(out))

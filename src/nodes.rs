@@ -115,25 +115,28 @@ pub fn render_node(rctx: &mut Rctx<'_>, node: &Node, out: &mut String) -> PyResu
             nodelist,
         } => {
             // AutoEscapeControlNode.render: mutate/restore context.autoescape.
+            let k_ae = pyo3::intern!(rctx.py(), "autoescape");
             let ctx = rctx.ctx.clone();
-            let old = ctx.getattr("autoescape")?;
-            ctx.setattr("autoescape", *setting)?;
+            let old = ctx.getattr(k_ae)?;
+            ctx.setattr(k_ae, *setting)?;
             rctx.set_autoescape_cache(Some(*setting));
             let res = render_list(rctx, nodelist, out);
             rctx.set_autoescape_cache(None);
-            ctx.setattr("autoescape", old)?;
+            ctx.setattr(k_ae, old)?;
             res
         }
         Node::Var { fe, filters, token } => {
             // VariableNode.render: resolve + render_value_in_context, with
             // UnicodeDecodeError swallowing to "".
-            match resolve_and_stringify(rctx, fe, filters) {
-                Ok(s) => {
-                    out.push_str(&s);
+            let start = out.len();
+            match resolve_and_render_into(rctx, fe, filters, out) {
+                Ok(()) => Ok(()),
+                Err(e) if e.is_instance_of::<PyUnicodeDecodeError>(rctx.py()) => {
+                    out.truncate(start);
                     Ok(())
                 }
-                Err(e) if e.is_instance_of::<PyUnicodeDecodeError>(rctx.py()) => Ok(()),
                 Err(e) => {
+                    out.truncate(start);
                     annotate_error(rctx, &e, token);
                     Err(e)
                 }
@@ -162,7 +165,7 @@ pub fn render_node(rctx: &mut Rctx<'_>, node: &Node, out: &mut String) -> PyResu
                             FlKey::Revcounter => st.len - st.i,
                             _ => st.len - st.i - 1,
                         };
-                        out.push_str(&v.to_string());
+                        push_i64(out, v);
                         Ok(())
                     } else {
                         // Grouped ints must go through stock's numberformat
@@ -189,13 +192,39 @@ pub fn render_node(rctx: &mut Rctx<'_>, node: &Node, out: &mut String) -> PyResu
         }
     }
 }
-fn resolve_and_stringify(
+/// Format an `i64` in decimal directly into `out` without a heap allocation.
+#[inline]
+pub(crate) fn push_i64(out: &mut String, v: i64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    let neg = v < 0;
+    let mut n = v.unsigned_abs();
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    if neg {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    // SAFETY: `buf[i..]` contains only ASCII digits and optional leading '-'.
+    let s = unsafe { std::str::from_utf8_unchecked(&buf[i..]) };
+    out.push_str(s);
+}
+
+fn resolve_and_render_into(
     rctx: &mut Rctx<'_>,
     fe: &FilterExpression,
     filters: &[BoundFilter],
-) -> PyResult<String> {
+    out: &mut String,
+) -> PyResult<()> {
     let obj = value::filter_expression_resolve(rctx, fe, filters)?;
-    value::render_value_in_context(rctx, &obj)
+    value::render_value_in_context_into(rctx, &obj, out)
 }
 
 /// `Var`-identical generic render of a rewritten `FlVar` (empty slot stack,
@@ -207,13 +236,15 @@ fn fl_generic(
     token: &Token,
     out: &mut String,
 ) -> PyResult<()> {
-    match resolve_and_stringify(rctx, fe, &[]) {
-        Ok(s) => {
-            out.push_str(&s);
+    let start = out.len();
+    match resolve_and_render_into(rctx, fe, &[], out) {
+        Ok(()) => Ok(()),
+        Err(e) if e.is_instance_of::<PyUnicodeDecodeError>(rctx.py()) => {
+            out.truncate(start);
             Ok(())
         }
-        Err(e) if e.is_instance_of::<PyUnicodeDecodeError>(rctx.py()) => Ok(()),
         Err(e) => {
+            out.truncate(start);
             annotate_error(rctx, &e, token);
             Err(e)
         }

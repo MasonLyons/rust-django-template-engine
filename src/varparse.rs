@@ -24,10 +24,52 @@ impl PyVer {
     }
 }
 
+/// Cached `Py<PyAny>` (e.g., `mark_safe`d string literal) stored inline on
+/// the AST node so it never leaks into a process-global dictionary and hits
+/// directly with zero hashing.
+#[derive(Default)]
+pub struct SafeCache(std::sync::OnceLock<pyo3::Py<pyo3::PyAny>>);
+
+impl SafeCache {
+    pub fn get_or_try_init<'py, F>(
+        &self,
+        py: pyo3::Python<'py>,
+        init: F,
+    ) -> pyo3::PyResult<pyo3::Bound<'py, pyo3::PyAny>>
+    where
+        F: FnOnce() -> pyo3::PyResult<pyo3::Py<pyo3::PyAny>>,
+    {
+        if let Some(v) = self.0.get() {
+            return Ok(v.bind(py).clone());
+        }
+        let v = init()?;
+        let _ = self.0.set(v.clone_ref(py));
+        Ok(v.into_bound(py))
+    }
+}
+
+impl Clone for SafeCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for SafeCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for SafeCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SafeCache")
+    }
+}
+
 /// Compile-time resolved value (Django: `Variable(constant).resolve({})`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum PyConst {
-    Str(String),
+    Str(String, SafeCache),
     /// `_("…")` constant: translated at render time via gettext.
     Translate(String),
 }
@@ -442,7 +484,7 @@ fn compile_constant(c: &str) -> Result<VarPart, FxError> {
         }
     }
     match unescape_string_literal(c) {
-        Ok(s) => Ok(VarPart::Const(PyConst::Str(s))),
+        Ok(s) => Ok(VarPart::Const(PyConst::Str(s, SafeCache::default()))),
         Err(()) => Err(FxError::Syntax(format!("Could not parse constant: '{c}'"))),
     }
 }
@@ -462,7 +504,7 @@ pub fn compile_variable(var: &str, ver: PyVer) -> Result<VarPart, FxError> {
         if translated {
             return Ok(VarPart::Const(PyConst::Translate(s)));
         }
-        return Ok(VarPart::Const(PyConst::Str(s)));
+        return Ok(VarPart::Const(PyConst::Str(s, SafeCache::default())));
     }
     if v.contains("._") || v.starts_with('_') {
         return Err(FxError::Syntax(format!(
@@ -563,7 +605,7 @@ mod tests {
         let fe = cf("'hello'").unwrap();
         assert!(!fe.is_var);
         match &fe.var {
-            VarPart::Const(PyConst::Str(s)) => assert_eq!(s, "hello"),
+            VarPart::Const(PyConst::Str(s, _)) => assert_eq!(s, "hello"),
             other => panic!("{other:?}"),
         }
     }
@@ -587,7 +629,7 @@ mod tests {
     fn filter_arg_colon_in_quoted() {
         let fe = cf("x|default:\"a:b c\"").unwrap();
         match &fe.filters[0].args[0] {
-            FilterArg::Const(PyConst::Str(s)) => assert_eq!(s, "a:b c"),
+            FilterArg::Const(PyConst::Str(s, _)) => assert_eq!(s, "a:b c"),
             other => panic!("{other:?}"),
         }
     }

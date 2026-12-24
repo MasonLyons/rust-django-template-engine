@@ -47,10 +47,13 @@ pub(crate) fn capfirst<'py>(
     if let Ok(st) = s.to_str() {
         let b = st.as_bytes()[0];
         if b < 128 {
-            return Ok(
-                PyString::new(py, &format!("{}{}", (b.to_ascii_uppercase() as char), &st[1..]))
-                    .into_any(),
-            );
+            if !b.is_ascii_lowercase() {
+                return Ok(s.into_any());
+            }
+            let mut out = String::with_capacity(st.len());
+            out.push(b.to_ascii_uppercase() as char);
+            out.push_str(&st[1..]);
+            return Ok(PyString::new(py, &out).into_any());
         }
     }
     let first = s.get_item(0)?.call_method0("upper")?;
@@ -341,6 +344,8 @@ pub(crate) fn truncatechars<'py>(
 }
 
 /// `truncatewords`: `Truncator(value).words(length, truncate=" …")`.
+/// Native port of `Truncator._text_words` for exact `str` / `SafeString`
+/// inputs with valid UTF-8; anything else keeps the stock Python `Truncator`.
 pub(crate) fn truncatewords<'py>(
     _rc: &mut Rctx<'py>,
     input: &Bound<'py, PyAny>,
@@ -354,6 +359,40 @@ pub(crate) fn truncatewords<'py>(
         Err(e) if is_err::<pyo3::exceptions::PyValueError>(py, &e) => return Ok(s.into_any()),
         Err(e) => return Err(e),
     };
+    if let Ok(length_i) = length.extract::<i64>() {
+        if length_i <= 0 {
+            return Ok(PyString::new(py, "").into_any());
+        }
+        let is_plain = input.is_exact_instance_of::<PyString>()
+            || input.get_type().is(helpers(py)?.safe_string.bind(py));
+        if is_plain {
+            if let Ok(raw) = s.to_str() {
+                let limit = usize::try_from(length_i).unwrap_or(usize::MAX);
+                let mut words = raw
+                    .split(crate::tags::simple::py_ws)
+                    .filter(|w| !w.is_empty());
+                let mut out = String::with_capacity(raw.len().min(256));
+                let mut count = 0usize;
+                let mut truncated = false;
+                while let Some(w) = words.next() {
+                    if count == limit {
+                        truncated = true;
+                        break;
+                    }
+                    if count > 0 {
+                        out.push(' ');
+                    }
+                    out.push_str(w);
+                    count += 1;
+                }
+                if truncated {
+                    let final_s = add_truncation_text(&out, " …");
+                    return Ok(PyString::new(py, &final_s).into_any());
+                }
+                return Ok(PyString::new(py, &out).into_any());
+            }
+        }
+    }
     let kwargs = pyo3::types::PyDict::new(py);
     kwargs.set_item("truncate", " …")?;
     let trunc = utils(py)?.truncator.bind(py).call1((s,))?;
@@ -367,7 +406,19 @@ pub(crate) fn upper<'py>(
     _args: &[Bound<'py, PyAny>],
     _ae: Option<bool>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    input.str()?.call_method0("upper")
+    let py = input.py();
+    let s = input.str()?;
+    if s.is_exact_instance_of::<PyString>() {
+        if let Ok(st) = s.to_str() {
+            if st.is_ascii() {
+                if !st.bytes().any(|b| b.is_ascii_lowercase()) {
+                    return Ok(s.into_any());
+                }
+                return Ok(PyString::new(py, &st.to_ascii_uppercase()).into_any());
+            }
+        }
+    }
+    s.call_method0(pyo3::intern!(py, "upper"))
 }
 
 /// `lower`: `value.lower()`.
@@ -377,7 +428,19 @@ pub(crate) fn lower<'py>(
     _args: &[Bound<'py, PyAny>],
     _ae: Option<bool>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    input.str()?.call_method0("lower")
+    let py = input.py();
+    let s = input.str()?;
+    if s.is_exact_instance_of::<PyString>() {
+        if let Ok(st) = s.to_str() {
+            if st.is_ascii() {
+                if !st.bytes().any(|b| b.is_ascii_uppercase()) {
+                    return Ok(s.into_any());
+                }
+                return Ok(PyString::new(py, &st.to_ascii_lowercase()).into_any());
+            }
+        }
+    }
+    s.call_method0(pyo3::intern!(py, "lower"))
 }
 
 /// `wordcount`: `len(value.split())`.

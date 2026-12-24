@@ -562,21 +562,22 @@ pub(crate) fn try_extends(
     rctx: &mut Rctx<'_>,
     p: &TagPayload,
     compiled_parent: &Bound<'_, PyAny>,
-) -> PyResult<Option<String>> {
+    out: &mut String,
+) -> PyResult<bool> {
     let py = rctx.py();
     if rctx.dbg.is_some() {
-        return Ok(None);
+        return Ok(false);
     }
     let Ok(parent) = compiled_parent.cast_exact::<Template>() else {
-        return Ok(None);
+        return Ok(false);
     };
     if parent.borrow().engine_ref(py).as_ptr() != rctx.engine.as_ptr() {
-        return Ok(None);
+        return Ok(false);
     }
     let rc = rctx.render_context()?;
     let cur = rc.getattr(intern!(py, "template"))?;
     let Ok(cur_t) = cur.cast_exact::<Template>() else {
-        return Ok(None);
+        return Ok(false);
     };
     // The extends node must belong to `render_context.template` (stock
     // reads its blocks off the node itself; ours come from that template).
@@ -584,22 +585,22 @@ pub(crate) fn try_extends(
         matches!(n, Node::Tag { kind: TagKind::Extends, payload, .. } if std::ptr::eq(&**payload, p))
     });
     if !owns {
-        return Ok(None);
+        return Ok(false);
     }
     let Some(child_idx) = Template::block_index(cur_t)? else {
-        return Ok(None);
+        return Ok(false);
     };
     let Some(parent_idx) = Template::block_index(parent)? else {
-        return Ok(None);
+        return Ok(false);
     };
     let frame = rctx.rc_frame()?.cast_into::<PyDict>()?;
     if frame.contains(intern!(py, "block_context"))? {
-        return Ok(None);
+        return Ok(false);
     }
     let nbc = match frame.get_item(native_key(py))? {
         Some(v) => match v.cast_into::<NativeBlockContext>() {
             Ok(n) => n,
-            Err(_) => return Ok(None),
+            Err(_) => return Ok(false),
         },
         None => {
             let n = Bound::new(py, NativeBlockContext { blocks: HashMap::new() })?;
@@ -631,19 +632,20 @@ pub(crate) fn try_extends(
     // reaches the parent's blocks through the adapters, which land in
     // `try_block` against the same frame.
     rc.setattr(intern!(py, "template"), parent)?;
-    let mut out = String::new();
     let res = if crate::engine::template_render_unpatched(py)? {
         let pt = parent.borrow();
-        nodes::render_list(rctx, pt.nodelist_ref(), &mut out)
+        nodes::render_list(rctx, pt.nodelist_ref(), out)
     } else {
         parent
             .call_method1(intern!(py, "_render"), (&rctx.ctx,))
-            .and_then(|v| super::py_str_of(&v))
-            .map(|s| out = s)
+            .and_then(|v| {
+                out.push_str(&v.str()?.to_string_lossy());
+                Ok(())
+            })
     };
     rc.setattr(intern!(py, "template"), &cur)?;
     res?;
-    Ok(Some(out))
+    Ok(true)
 }
 
 /// Before the stock-object extends path runs in a frame where an outer

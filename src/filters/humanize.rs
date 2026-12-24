@@ -93,7 +93,46 @@ fn native_intcomma(py: Python<'_>, n: i64) -> PyResult<Option<String>> {
     let Ok(sep) = sep.cast_exact::<PyString>() else {
         return Ok(None);
     };
-    let sep_rev: String = sep.to_str()?.chars().rev().collect();
+    let sep_str = sep.to_str()?;
+    // Fast path for the common case: constant grouping (e.g. 3) + 1-byte
+    // ASCII separator (e.g. ',' or ' '). Formats directly in a stack buffer.
+    if intervals.len() == 2
+        && intervals[1] == 0
+        && intervals[0] > 0
+        && sep_str.len() == 1
+        && sep_str.is_ascii()
+    {
+        let group = usize::try_from(intervals[0]).unwrap_or(3);
+        let sep_b = sep_str.as_bytes()[0];
+        let mut buf = [0u8; 40];
+        let mut i = buf.len();
+        let mut v = n.unsigned_abs();
+        let mut cnt = 0usize;
+        if v == 0 {
+            i -= 1;
+            buf[i] = b'0';
+        } else {
+            while v > 0 {
+                if cnt == group {
+                    i -= 1;
+                    buf[i] = sep_b;
+                    cnt = 0;
+                }
+                i -= 1;
+                buf[i] = b'0' + (v % 10) as u8;
+                v /= 10;
+                cnt += 1;
+            }
+        }
+        if n < 0 {
+            i -= 1;
+            buf[i] = b'-';
+        }
+        // SAFETY: `buf[i..]` contains only ASCII digits, '-', and ASCII `sep_b`.
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[i..]) };
+        return Ok(Some(s.to_string()));
+    }
+    let sep_rev: String = sep_str.chars().rev().collect();
     let digits = n.unsigned_abs().to_string();
     let mut active = intervals.remove(0);
     let mut gd = String::with_capacity(digits.len() * 2);

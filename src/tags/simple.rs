@@ -77,20 +77,16 @@ pub(crate) fn csrf(rctx: &mut Rctx<'_>, p: &TagPayload, out: &mut String) -> PyR
     let TagPayload::Csrf { token } = p else {
         return Ok(());
     };
-    let res = do_csrf(rctx);
-    match res {
-        Ok(s) => {
-            out.push_str(&s);
-            Ok(())
-        }
-        Err(e) => {
-            annotate(rctx, &e, token);
-            Err(e)
-        }
+    let start = out.len();
+    let res = do_csrf(rctx, out);
+    if let Err(e) = &res {
+        out.truncate(start);
+        annotate(rctx, e, token);
     }
+    res
 }
 
-fn do_csrf(rctx: &mut Rctx<'_>) -> PyResult<String> {
+fn do_csrf(rctx: &mut Rctx<'_>, out: &mut String) -> PyResult<()> {
     let py = rctx.py();
     let f = fns(py)?;
     let csrf_token = rctx
@@ -106,17 +102,19 @@ fn do_csrf(rctx: &mut Rctx<'_>) -> PyResult<String> {
             if exact {
                 if let Ok(rs) = s.to_str() {
                     if !rs.is_empty() && rs != "NOTPROVIDED" {
-                        let esc = value::conditional_escape_str(&t)?;
-                        return Ok(format!(
-                            r#"<input type="hidden" name="csrfmiddlewaretoken" value="{esc}">"#
-                        ));
+                        out.push_str(r#"<input type="hidden" name="csrfmiddlewaretoken" value=""#);
+                        value::conditional_escape_into(&t, out)?;
+                        out.push_str(r#"">"#);
+                        return Ok(());
                     }
                 }
             }
         }
         if t.is_truthy()? {
             if t.eq(PyString::new(py, "NOTPROVIDED"))? {
-                return py_str_of(&f.format_html.bind(py).call0()?);
+                let v = f.format_html.bind(py).call0()?;
+                out.push_str(&v.str()?.to_string_lossy());
+                return Ok(());
             }
             let v = f.format_html.bind(py).call1((
                 PyString::new(
@@ -125,13 +123,14 @@ fn do_csrf(rctx: &mut Rctx<'_>) -> PyResult<String> {
                 ),
                 &t,
             ))?;
-            return py_str_of(&v);
+            out.push_str(&v.str()?.to_string_lossy());
+            return Ok(());
         }
     }
-    if f.settings.bind(py).getattr("DEBUG")?.is_truthy()? {
+    if f.settings.bind(py).getattr(pyo3::intern!(py, "DEBUG"))?.is_truthy()? {
         let ver61 = rctx
             .engine
-            .getattr("ver")
+            .getattr(pyo3::intern!(py, "ver"))
             .map(|v| v.eq("6.1").unwrap_or(false))
             .unwrap_or(false);
         let msg = if ver61 {
@@ -141,7 +140,7 @@ fn do_csrf(rctx: &mut Rctx<'_>) -> PyResult<String> {
         };
         let _ = f.warnings.bind(py).call_method1("warn", (msg,));
     }
-    Ok(String::new())
+    Ok(())
 }
 
 /// `DebugNode.render`.
@@ -403,32 +402,30 @@ pub(crate) fn first_of(rctx: &mut Rctx<'_>, p: &TagPayload, out: &mut String) ->
     else {
         return Ok(());
     };
-    let res = (|| -> PyResult<String> {
-        let mut first = String::new();
+    let start = out.len();
+    let res = (|| -> PyResult<()> {
         for v in vars {
             let value = expr_res_ign(rctx, v, true)?;
             if value.is_truthy()? {
-                first = value::render_value_in_context(rctx, &value)?;
-                break;
+                if let Some(name) = asvar {
+                    let first = value::render_value_in_context(rctx, &value)?;
+                    rctx.set_item(name, &PyString::new(rctx.py(), &first).into_any())?;
+                } else {
+                    value::render_value_in_context_into(rctx, &value, out)?;
+                }
+                return Ok(());
             }
         }
         if let Some(name) = asvar {
-            rctx.set_item(name, &PyString::new(rctx.py(), &first).into_any())?;
-            Ok(String::new())
-        } else {
-            Ok(first)
+            rctx.set_item(name, &PyString::new(rctx.py(), "").into_any())?;
         }
+        Ok(())
     })();
-    match res {
-        Ok(s) => {
-            out.push_str(&s);
-            Ok(())
-        }
-        Err(e) => {
-            annotate(rctx, &e, token);
-            Err(e)
-        }
+    if let Err(e) = &res {
+        out.truncate(start);
+        annotate(rctx, e, token);
     }
+    res
 }
 
 /// `WidthRatioNode.render`.
