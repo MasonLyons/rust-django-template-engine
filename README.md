@@ -9,7 +9,8 @@ It re-implements the Django template language natively: the lexer, parser,
 node tree, renderer, and the built-in tags and filters. It produces
 **byte-identical output** to stock Django and passes **100% of Django's own
 template test suite** on Django 5.2 and 6.1. On the benchmark below it renders
-**~32× faster** and compiles templates **~12× faster** than stock Django.
+**~30× faster** and compiles templates **~12× faster** than stock Django
+(and **~9.5× faster** than Jinja2).
 
 ```python
 TEMPLATES = [
@@ -143,46 +144,46 @@ stock Django.
 
 | scenario | render stock | render rust | render × | compile stock | compile rust | compile × |
 |---|---:|---:|---:|---:|---:|---:|
-| simple_var | 13.3 µs | 2.1 µs | **6.34×** | 24.2 µs | 1.6 µs | **15.08×** |
-| filter_chain | 77.1 µs | 3.7 µs | **21.00×** | 158.5 µs | 4.1 µs | **38.28×** |
-| many_vars | 155.5 µs | 5.8 µs | **26.64×** | 551.7 µs | 32.4 µs | **17.05×** |
-| loop | 5306.4 µs | 46.3 µs | **114.56×** | 101.4 µs | 5.5 µs | **18.30×** |
-| if_branch | 1831.3 µs | 54.4 µs | **33.68×** | 122.6 µs | 7.0 µs | **17.46×** |
-| attr_lookup | 2114.0 µs | 68.0 µs | **31.11×** | 179.3 µs | 9.1 µs | **19.64×** |
-| autoescape | 786.6 µs | 39.7 µs | **19.81×** | 72.5 µs | 4.2 µs | **17.28×** |
-| cycle_reset | 791.7 µs | 34.2 µs | **23.13×** | 136.8 µs | 6.4 µs | **21.29×** |
-| firstof_widthratio | 33.8 µs | 2.7 µs | **12.35×** | 100.3 µs | 5.9 µs | **17.14×** |
-| date_filter | 3336.1 µs | 25.4 µs | **131.40×** | 98.3 µs | 3.9 µs | **25.03×** |
-| url_tag | 58.1 µs | 4.0 µs | **14.58×** | 41.9 µs | 2.7 µs | **15.58×** |
-| include | 3346.2 µs | 114.8 µs | **29.16×** | 71.8 µs | 9.9 µs | **7.25×** |
-| extends | 1728.1 µs | 30.5 µs | **56.62×** | 122.0 µs | 13.7 µs | **8.91×** |
-| nested_table | 3683.1 µs | 51.6 µs | **71.33×** | 118.6 µs | 8.5 µs | **13.95×** |
-| with_if_scopes | 91.1 µs | 5.5 µs | **16.59×** | 727.0 µs | 41.9 µs | **17.35×** |
-| spaceless_table | 22.7 µs | 1.9 µs | **11.88×** | 13.1 µs | 1.7 µs | **7.85×** |
-| bridged_simple_tag | 298.4 µs | 21.5 µs | **13.85×** | 75.3 µs | 16.8 µs | **4.48×** |
-| cached_extends | 232.4 µs | 19.8 µs | **11.74×** | 1.2 µs | 0.3 µs | **3.49×** |
-| value_types | 4808.9 µs | 113.1 µs | **42.51×** | 53.5 µs | 3.0 µs | **17.95×** |
-| csrf_token_loop | 335.8 µs | 10.1 µs | **33.18×** | 44.5 µs | 3.2 µs | **13.81×** |
-| inclusion_tag | 1199.2 µs | 58.0 µs | **20.69×** | 76.5 µs | 18.4 µs | **4.15×** |
-| include_with | 4228.8 µs | 113.6 µs | **37.23×** | 109.1 µs | 16.5 µs | **6.59×** |
-| index_none_lookup | 12925.7 µs | 121.1 µs | **106.77×** | 106.6 µs | 8.4 µs | **12.73×** |
-| object_attrs | 3057.5 µs | 61.8 µs | **49.51×** | 82.7 µs | 6.0 µs | **13.68×** |
-| object_methods | 1464.4 µs | 102.2 µs | **14.33×** | 69.7 µs | 5.3 µs | **13.28×** |
-| object_properties | 3132.7 µs | 103.7 µs | **30.22×** | 101.4 µs | 7.6 µs | **13.34×** |
-| realistic_page | 20540.8 µs | 850.2 µs | **24.16×** | 1.2 µs | 0.3 µs | **3.68×** |
-| floatformat | 13972.6 µs | 280.1 µs | **49.89×** | 228.3 µs | 8.6 µs | **26.46×** |
-| urlize | 11270.9 µs | 211.5 µs | **53.28×** | 133.5 µs | 5.1 µs | **26.39×** |
-| join | 3321.3 µs | 97.9 µs | **33.92×** | 145.8 µs | 5.2 µs | **28.10×** |
-| i18n_tags | 3371.4 µs | 88.1 µs | **38.25×** | 179.6 µs | 16.7 µs | **10.76×** |
-| aware_dates | 20608.2 µs | 260.7 µs | **79.05×** | 233.4 µs | 8.4 µs | **27.72×** |
-| localtime_block | 20053.7 µs | 262.7 µs | **76.33×** | 262.9 µs | 51.5 µs | **5.11×** |
-| simple_block_tag | 2025.6 µs | 84.7 µs | **23.92×** | 222.6 µs | 118.0 µs | **1.89×** |
-| striptags_intcomma | 5544.4 µs | 83.4 µs | **66.47×** | 162.2 µs | 15.4 µs | **10.52×** |
-| truncate_html_sizes | 15970.9 µs | 396.7 µs | **40.26×** | 218.1 µs | 18.5 µs | **11.82×** |
-| engine_e2e | 942.8 µs | 24.3 µs | **38.81×** | 75.9 µs | 8.8 µs | **8.60×** |
-| **geomean** | | | **32.09×** | | | **12.15×** |
+| simple_var | 13.1 µs | 2.4 µs | **5.38×** | 23.5 µs | 1.6 µs | **14.28×** |
+| filter_chain | 69.1 µs | 4.1 µs | **16.95×** | 154.6 µs | 4.3 µs | **35.59×** |
+| many_vars | 165.8 µs | 6.3 µs | **26.33×** | 557.3 µs | 32.0 µs | **17.40×** |
+| loop | 4211.9 µs | 45.2 µs | **93.29×** | 103.8 µs | 5.3 µs | **19.54×** |
+| if_branch | 1744.3 µs | 54.4 µs | **32.04×** | 119.3 µs | 6.9 µs | **17.33×** |
+| attr_lookup | 2057.2 µs | 67.2 µs | **30.61×** | 172.2 µs | 8.3 µs | **20.72×** |
+| autoescape | 768.8 µs | 41.0 µs | **18.76×** | 71.4 µs | 4.0 µs | **17.69×** |
+| cycle_reset | 757.1 µs | 34.2 µs | **22.14×** | 128.2 µs | 6.5 µs | **19.86×** |
+| firstof_widthratio | 37.4 µs | 2.6 µs | **14.31×** | 98.0 µs | 5.4 µs | **18.04×** |
+| date_filter | 2539.1 µs | 24.4 µs | **103.87×** | 95.9 µs | 4.0 µs | **24.11×** |
+| url_tag | 47.7 µs | 3.7 µs | **12.95×** | 41.6 µs | 2.5 µs | **16.35×** |
+| include | 3484.5 µs | 113.4 µs | **30.72×** | 71.6 µs | 10.0 µs | **7.18×** |
+| extends | 1357.2 µs | 33.7 µs | **40.28×** | 120.3 µs | 13.3 µs | **9.03×** |
+| nested_table | 3048.6 µs | 48.6 µs | **62.72×** | 124.6 µs | 8.2 µs | **15.16×** |
+| with_if_scopes | 89.0 µs | 5.2 µs | **16.99×** | 738.8 µs | 40.7 µs | **18.16×** |
+| spaceless_table | 23.4 µs | 1.9 µs | **12.14×** | 13.0 µs | 1.6 µs | **7.91×** |
+| bridged_simple_tag | 290.0 µs | 21.0 µs | **13.81×** | 76.4 µs | 18.3 µs | **4.18×** |
+| cached_extends | 213.8 µs | 20.9 µs | **10.21×** | 1.3 µs | 0.4 µs | **3.71×** |
+| value_types | 3931.2 µs | 111.2 µs | **35.35×** | 55.8 µs | 3.0 µs | **18.89×** |
+| csrf_token_loop | 342.1 µs | 9.7 µs | **35.18×** | 45.2 µs | 3.1 µs | **14.40×** |
+| inclusion_tag | 1266.9 µs | 59.3 µs | **21.36×** | 79.6 µs | 15.9 µs | **5.00×** |
+| include_with | 3942.7 µs | 109.2 µs | **36.12×** | 106.1 µs | 15.6 µs | **6.81×** |
+| index_none_lookup | 11723.5 µs | 119.2 µs | **98.36×** | 105.6 µs | 8.2 µs | **12.86×** |
+| object_attrs | 2595.6 µs | 62.5 µs | **41.51×** | 80.7 µs | 6.0 µs | **13.40×** |
+| object_methods | 1435.6 µs | 100.7 µs | **14.26×** | 68.3 µs | 5.0 µs | **13.64×** |
+| object_properties | 2792.5 µs | 101.0 µs | **27.65×** | 102.9 µs | 7.1 µs | **14.48×** |
+| realistic_page | 20877.0 µs | 806.0 µs | **25.90×** | 1.3 µs | 0.3 µs | **4.03×** |
+| floatformat | 12098.4 µs | 263.3 µs | **45.95×** | 226.0 µs | 8.8 µs | **25.74×** |
+| urlize | 11142.2 µs | 212.5 µs | **52.45×** | 137.1 µs | 4.9 µs | **28.18×** |
+| join | 3527.0 µs | 98.3 µs | **35.88×** | 148.0 µs | 5.5 µs | **26.82×** |
+| i18n_tags | 2980.1 µs | 84.8 µs | **35.14×** | 178.2 µs | 14.9 µs | **11.93×** |
+| aware_dates | 16142.4 µs | 258.3 µs | **62.50×** | 234.0 µs | 8.4 µs | **27.88×** |
+| localtime_block | 15642.6 µs | 263.5 µs | **59.37×** | 250.4 µs | 51.7 µs | **4.84×** |
+| simple_block_tag | 1984.8 µs | 83.0 µs | **23.92×** | 218.4 µs | 113.3 µs | **1.93×** |
+| striptags_intcomma | 5174.0 µs | 81.6 µs | **63.44×** | 154.4 µs | 15.6 µs | **9.87×** |
+| truncate_html_sizes | 13499.9 µs | 371.8 µs | **36.31×** | 213.4 µs | 17.7 µs | **12.03×** |
+| engine_e2e | 726.3 µs | 24.5 µs | **29.65×** | 73.5 µs | 9.1 µs | **8.11×** |
+| **geomean** | | | **29.65×** | | | **12.36×** |
 
-*Linux x86_64, Python 3.13.18, Django 6.1.2, release build.*
+*Linux x86_64, Python 3.13.18, Django 6.1.4, release build.*
 
 **Methodology.** [`benchmarks/bench.py`](benchmarks/bench.py) first renders
 every scenario on both engines and aborts unless the output is byte-identical,
@@ -199,8 +200,8 @@ production.
   `block.super`, an `{% include %}` per row, model-like objects with
   attributes, methods and properties, and the `date`, `floatformat`, `urlize`
   and `join` filters, all through the cached loader.
-- The weakest rows are `simple_var` (6.3×, dominated by fixed per-render
-  overhead) and `cached_extends` (11.7×, small template with inheritance).
+- The weakest rows are `simple_var` (5.4×, dominated by fixed per-render
+  overhead) and `cached_extends` (10.2×, small template with inheritance).
 - This measures template time only. A view's database queries and middleware
   are unaffected, so whole-request gains depend on how much of each request
   is spent rendering.
@@ -209,7 +210,8 @@ production.
   `{% url %}`, i18n tags, messages, a form and humanize filters. Python code
   that the page calls (context processors, form and widget classes,
   translation catalog lookups, bridged tags) runs at the same speed on both
-  engines, so this page is about 3.5× faster rather than 15×.
+  engines, so this page is about 4.4× faster (`7326 µs` vs `1661 µs`) rather
+  than 30×.
 
 HTML escaping and the lexer's tag scanner use portable SIMD: `fearless_simd`
 picks SSE2 on x86_64 and NEON on aarch64, and `memchr` picks the best
@@ -227,59 +229,61 @@ markupsafe writes `&#39;` where Django writes `&#x27;`.
 
 | scenario | render stock | render jinja2 | render rust | rust vs jinja2 |
 |---|---:|---:|---:|---:|
-| simple_var | 12.0 µs | 14.3 µs | 2.7 µs | **5.37×** |
-| filter_chain | 70.5 µs | 55.7 µs | 5.8 µs | **9.55×** |
-| many_vars | 145.0 µs | 41.8 µs | 7.5 µs | **5.55×** |
-| loop | 4687.9 µs | 573.3 µs | 131.4 µs | **4.36×** |
-| if_branch | 1653.0 µs | 52.3 µs | 52.3 µs | **1.00×** |
-| attr_lookup | 1839.5 µs | 469.1 µs | 101.6 µs | **4.62×** |
-| autoescape | 705.1 µs | 199.1 µs | 42.8 µs | **4.65×** |
-| cycle_reset | 726.1 µs | 1095.8 µs | 69.6 µs | **15.75×** |
-| firstof_widthratio | 30.1 µs | 18.8 µs | 3.0 µs | **6.22×** |
-| date_filter | 2992.4 µs | 2406.9 µs | 90.9 µs | **26.47×** |
-| url_tag | 50.2 µs | 52.8 µs | 6.0 µs | **8.78×** |
-| include | 3006.5 µs | 865.6 µs | 292.6 µs | **2.96×** |
-| extends | 1641.8 µs | 94.5 µs | 28.7 µs | **3.29×** |
-| nested_table | 3562.6 µs | 127.7 µs | 108.5 µs | **1.18×** |
-| with_if_scopes | 88.5 µs | 14.5 µs | 10.5 µs | **1.38×** |
-| bridged_simple_tag | 262.9 µs | 121.2 µs | 26.7 µs | **4.54×** |
-| cached_extends | 217.2 µs | 56.3 µs | 28.8 µs | **1.95×** |
-| csrf_token_loop | 313.4 µs | 52.8 µs | 14.8 µs | **3.56×** |
-| include_with | 3764.5 µs | 1162.4 µs | 390.4 µs | **2.98×** |
-| index_none_lookup | 11763.6 µs | 220.9 µs | 193.1 µs | **1.14×** |
-| object_attrs | 2788.8 µs | 231.4 µs | 86.1 µs | **2.69×** |
-| object_methods | 1321.7 µs | 498.0 µs | 122.9 µs | **4.05×** |
-| object_properties | 2684.8 µs | 350.2 µs | 114.0 µs | **3.07×** |
-| realistic_page | 19678.5 µs | 14524.2 µs | 1500.0 µs | **9.68×** |
-| floatformat | 12933.4 µs | 10654.0 µs | 885.6 µs | **12.03×** |
-| urlize | 11253.3 µs | 10490.7 µs | 301.7 µs | **34.77×** |
-| join | 3047.0 µs | 1034.8 µs | 251.4 µs | **4.12×** |
-| i18n_tags | 3231.8 µs | 2616.2 µs | 348.3 µs | **7.51×** |
-| aware_dates | 19275.8 µs | 15657.8 µs | 1482.7 µs | **10.56×** |
-| striptags_intcomma | 5105.1 µs | 4305.4 µs | 602.6 µs | **7.14×** |
-| truncate_html_sizes | 14623.5 µs | 13136.0 µs | 790.8 µs | **16.61×** |
-| engine_e2e | 783.3 µs | 45.6 µs | 16.3 µs | **2.80×** |
-| **geomean** | | | | **4.93×** |
+| simple_var | 12.9 µs | 13.8 µs | 2.0 µs | **6.77×** |
+| filter_chain | 66.0 µs | 52.0 µs | 3.6 µs | **14.39×** |
+| many_vars | 145.8 µs | 45.0 µs | 6.2 µs | **7.28×** |
+| loop | 3931.2 µs | 582.5 µs | 45.5 µs | **12.80×** |
+| if_branch | 1748.9 µs | 56.0 µs | 54.6 µs | **1.03×** |
+| attr_lookup | 1939.4 µs | 505.4 µs | 67.4 µs | **7.49×** |
+| autoescape | 768.7 µs | 210.5 µs | 39.6 µs | **5.32×** |
+| cycle_reset | 712.3 µs | 1092.4 µs | 33.8 µs | **32.34×** |
+| firstof_widthratio | 32.7 µs | 20.8 µs | 2.7 µs | **7.65×** |
+| date_filter | 2441.1 µs | 1855.1 µs | 25.1 µs | **73.89×** |
+| url_tag | 43.8 µs | 46.1 µs | 3.6 µs | **12.77×** |
+| include | 3122.5 µs | 891.3 µs | 94.6 µs | **9.42×** |
+| extends | 1262.5 µs | 105.5 µs | 19.4 µs | **5.44×** |
+| nested_table | 3087.6 µs | 137.9 µs | 50.7 µs | **2.72×** |
+| with_if_scopes | 85.2 µs | 14.1 µs | 5.2 µs | **2.68×** |
+| bridged_simple_tag | 307.2 µs | 123.1 µs | 21.7 µs | **5.67×** |
+| cached_extends | 205.6 µs | 66.6 µs | 20.2 µs | **3.29×** |
+| csrf_token_loop | 324.8 µs | 56.2 µs | 9.7 µs | **5.76×** |
+| include_with | 3580.1 µs | 1206.0 µs | 96.7 µs | **12.47×** |
+| index_none_lookup | 11810.5 µs | 239.7 µs | 118.8 µs | **2.02×** |
+| object_attrs | 2525.0 µs | 247.9 µs | 62.4 µs | **3.97×** |
+| object_methods | 1427.5 µs | 512.3 µs | 102.6 µs | **4.99×** |
+| object_properties | 2822.0 µs | 362.9 µs | 111.0 µs | **3.27×** |
+| realistic_page | 19291.7 µs | 15104.3 µs | 817.7 µs | **18.47×** |
+| floatformat | 11838.9 µs | 8969.4 µs | 264.9 µs | **33.86×** |
+| urlize | 11326.0 µs | 10803.9 µs | 224.7 µs | **48.09×** |
+| join | 3284.5 µs | 1037.2 µs | 105.4 µs | **9.84×** |
+| i18n_tags | 2657.5 µs | 2169.6 µs | 86.6 µs | **25.05×** |
+| aware_dates | 16883.7 µs | 12660.2 µs | 251.4 µs | **50.37×** |
+| striptags_intcomma | 5088.8 µs | 4616.3 µs | 82.5 µs | **55.96×** |
+| truncate_html_sizes | 13692.6 µs | 12379.6 µs | 370.0 µs | **33.46×** |
+| engine_e2e | 622.9 µs | 49.9 µs | 11.7 µs | **4.26×** |
+| **geomean** | | | | **9.46×** |
 
-*Same machine as above; Jinja2 3.1.6. Over the same rows, Jinja2 renders
-3.35× faster than stock Django and this engine renders 16.54× faster.*
+*Same machine as above; Django 6.1.4, Jinja2 3.1.6 (MarkupSafe 3.0.4). Over the
+same rows, Jinja2 renders 3.21× faster than stock Django and this engine
+renders 30.39× faster.*
 
 - **Compile.** Jinja2 compiles every template to Python bytecode. A fresh
-  parse takes about 9× longer than stock Django and **149×** longer than
-  this engine (geomean). A cache-hit `get_template()` is 2.8× faster here
+  parse takes about 10× longer than stock Django and **154×** longer than
+  this engine (geomean). A cache-hit `get_template()` is 2.4× faster here
   than in Jinja2.
-- **Where Jinja2 keeps up.** `if_branch` (1.00×) is a loop of integer
+- **Where Jinja2 keeps up.** `if_branch` (1.03×) is a loop of integer
   comparisons. Jinja2 turns `n > 90` into a Python `>` on the raw value,
   which is as fast as the native comparison here. Rows made of plain loops
-  and lookups (`nested_table`, `index_none_lookup`, `with_if_scopes`) are
-  also close to even.
+  and lookups (`index_none_lookup`, `with_if_scopes`, `nested_table`) are
+  2–3× faster here.
 - **Where it doesn't.** Jinja2 has no `date`, `floatformat`, `urlize`,
   `intcomma` or `truncatewords_html`, and its `filesizeformat` and
   `truncate` give different output from Django's. Django projects register
   Django's own filter functions in Jinja2 (as django-jinja does), and the
   benchmark does too, so those rows run Python code at stock speed.
   Here they are native, which is why `realistic_page`, `urlize`, `date_filter`,
-  `aware_dates` and `truncate_html_sizes` are 9–35× faster than Jinja2.
+  `aware_dates`, `floatformat`, `striptags_intcomma` and
+  `truncate_html_sizes` are 18–74× faster than Jinja2.
 - **Setup.** `autoescape=True`, `ChainableUndefined` (missing lookups render
   as empty, as in DTL), `auto_reload=False`, and the i18n extension wired to
   Django's gettext. Because Jinja2 always caches compiled templates, the
