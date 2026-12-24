@@ -114,9 +114,11 @@ pub(crate) fn native_into_for(
                 .getattr("__qualname__")
                 .and_then(|m| m.extract())
                 .unwrap_or_default();
-            if qualname == "intcomma" {
-                return Ok(Some(humanize::intcomma_into));
-            }
+            return Ok(match qualname.as_str() {
+                "intcomma" => Some(humanize::intcomma_into),
+                "intword" => Some(humanize::intword_into),
+                _ => None,
+            });
         }
         return Ok(None);
     };
@@ -294,13 +296,39 @@ pub(crate) fn trans_state(py: Python<'_>) -> Option<TransState> {
     // `_default` (`settings.LANGUAGE_CODE`) — not `get_language()`, which
     // `_trans` may route to `trans_null` independently.
     let lang = match cvar_language(py) {
-        CvarLang::Lang(Some(l)) => l,
+        CvarLang::Lang(LangVal::PyStr(s)) => s.to_str().ok()?.to_string(),
         // `deactivate_all()`: a `NullTranslations` (untranslated text).
-        CvarLang::Lang(None) => "\0deactivated".to_string(),
+        CvarLang::Lang(LangVal::None) => "\0deactivated".to_string(),
         CvarLang::Unset => setting(py, "LANGUAGE_CODE")?.extract().ok()?,
         CvarLang::Unknown => return None,
     };
     Some(TransState { lang, real })
+}
+
+/// Zero-allocation variant of `trans_state` for hot render paths (`dates.rs`).
+pub(crate) fn trans_state_fast<'py>(py: Python<'py>) -> Option<(u8, LangVal<'py>)> {
+    let mut real = 0u8;
+    for (bit, name) in [(1u8, "gettext"), (2u8, "pgettext")] {
+        if let TransImpl::Real = trans_impl(py, name)? {
+            real |= bit;
+        }
+    }
+    if real == 0 {
+        return Some((0, LangVal::None));
+    }
+    let lang = match cvar_language(py) {
+        CvarLang::Lang(l) => l,
+        CvarLang::Unset => {
+            let v = setting(py, "LANGUAGE_CODE")?;
+            if v.is_none() {
+                LangVal::None
+            } else {
+                LangVal::PyStr(v.cast_into_exact::<PyString>().ok()?)
+            }
+        }
+        CvarLang::Unknown => return None,
+    };
+    Some((real, lang))
 }
 
 /// Return an interned `PyString` for hot static names without allocating.
@@ -414,29 +442,54 @@ fn trans_impl(py: Python<'_>, name: &str) -> Option<TransImpl> {
     }
 }
 
+/// Zero-allocation language value borrowed from a Python `str` (or `None`
+/// after `deactivate_all()`).
+pub(crate) enum LangVal<'py> {
+    None,
+    PyStr(Bound<'py, PyString>),
+}
+
+impl<'py> LangVal<'py> {
+    #[inline]
+    pub(crate) fn as_deref(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            Self::PyStr(s) => s.to_str().ok(),
+        }
+    }
+}
+
 /// Native `django.utils.translation.get_language()`: `Some(lang)` with
-/// `lang = None` after `deactivate_all()` (whose `to_language` returns
+/// `LangVal::None` after `deactivate_all()` (whose `to_language` returns
 /// None); outer `None` when the answer cannot be derived natively (callers
 /// take the Python path).
-pub(crate) fn get_language(py: Python<'_>) -> Option<Option<String>> {
+pub(crate) fn get_language<'py>(py: Python<'py>) -> Option<LangVal<'py>> {
+    let from_setting = || -> Option<LangVal<'py>> {
+        let v = setting(py, "LANGUAGE_CODE")?;
+        if v.is_none() {
+            Some(LangVal::None)
+        } else {
+            Some(LangVal::PyStr(v.cast_into_exact::<PyString>().ok()?))
+        }
+    };
     if let TransImpl::Null = trans_impl(py, "get_language")? {
         // `trans_null.get_language` → `settings.LANGUAGE_CODE`.
-        return setting(py, "LANGUAGE_CODE")?.extract().ok();
+        return from_setting();
     }
     match cvar_language(py) {
         CvarLang::Lang(l) => Some(l),
-        CvarLang::Unset => setting(py, "LANGUAGE_CODE")?.extract().ok(),
+        CvarLang::Unset => from_setting(),
         CvarLang::Unknown => None,
     }
 }
 
 /// Outcome of reading `trans_real._active` natively.
-enum CvarLang {
+enum CvarLang<'py> {
     /// No translation active for this thread (stock falls back to
     /// `settings.LANGUAGE_CODE`).
     Unset,
-    /// `_active.value.to_language()` (None after `deactivate_all()`).
-    Lang(Option<String>),
+    /// `_active.value.to_language()` (`LangVal::None` after `deactivate_all()`).
+    Lang(LangVal<'py>),
     /// Unexpected shape / failed call.
     Unknown,
 }
@@ -446,14 +499,14 @@ enum CvarLang {
 /// storage merely inherited from another thread stays invisible, exactly
 /// like stock). Memoizes `active.to_language()` for stock `DjangoTranslation`
 /// / `NullTranslations` instances (whose language never changes after init).
-fn cvar_language(py: Python<'_>) -> CvarLang {
+fn cvar_language<'py>(py: Python<'py>) -> CvarLang<'py> {
     static TRANS_TYPES: PyOnceLock<(Py<pyo3::types::PyType>, Py<pyo3::types::PyType>)> =
         PyOnceLock::new();
-    type LangMemo = Option<(Py<PyAny>, Option<String>)>;
+    type LangMemo = Option<(Py<PyAny>, Option<Py<PyString>>)>;
     thread_local! {
         static LAST_LANG: RefCell<LangMemo> = const { RefCell::new(None) };
     }
-    let inner = || -> Option<CvarLang> {
+    let inner = || -> Option<CvarLang<'py>> {
         let cvar = TRANS_ACTIVE.cvar(py)?;
         let Some(active) = local_value(py, &cvar)? else {
             return Some(CvarLang::Unset);
@@ -465,15 +518,18 @@ fn cvar_language(py: Python<'_>) -> CvarLang {
             c.borrow()
                 .as_ref()
                 .filter(|(obj, _)| obj.bind(py).is(&active))
-                .map(|(_, lang)| lang.clone())
+                .map(|(_, lang)| match lang {
+                    Some(s) => LangVal::PyStr(s.bind(py).clone()),
+                    None => LangVal::None,
+                })
         }) {
             return Some(CvarLang::Lang(hit));
         }
         let l = active.call_method0(pyo3::intern!(py, "to_language")).ok()?;
         let lang = if l.is_none() {
-            None
+            LangVal::None
         } else {
-            Some(l.extract::<String>().ok()?)
+            LangVal::PyStr(l.cast_into_exact::<PyString>().ok()?)
         };
         if let Ok((dt, nt)) = TRANS_TYPES.get_or_try_init(py, || -> PyResult<_> {
             let dt = py
@@ -490,8 +546,12 @@ fn cvar_language(py: Python<'_>) -> CvarLang {
         }) {
             let ty = active.get_type();
             if ty.is(dt.bind(py)) || ty.is(nt.bind(py)) {
+                let stored = match &lang {
+                    LangVal::PyStr(s) => Some(s.clone().unbind()),
+                    LangVal::None => None,
+                };
                 LAST_LANG.with(|c| {
-                    *c.borrow_mut() = Some((active.clone().unbind(), lang.clone()));
+                    *c.borrow_mut() = Some((active.clone().unbind(), stored));
                 });
             }
         }
@@ -1183,19 +1243,30 @@ pub(crate) fn get_format<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     static FORMATS: PyOnceLock<Py<PyDict>> = PyOnceLock::new();
     static GET_FORMAT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-    type KeyCache = Option<(String, Option<String>, Py<pyo3::types::PyTuple>)>;
+    struct FormatKeyCache {
+        lang: Option<String>,
+        entries: Vec<(String, Py<pyo3::types::PyTuple>)>,
+    }
     thread_local! {
-        static LAST_KEY: RefCell<KeyCache> = const { RefCell::new(None) };
+        static KEY_CACHE: RefCell<FormatKeyCache> = const {
+            RefCell::new(FormatKeyCache {
+                lang: None,
+                entries: Vec::new(),
+            })
+        };
     }
     let globals = FORMATS
         .get_or_try_init(py, || -> PyResult<Py<PyDict>> {
             Ok(py.import("django.utils.formats")?.dict().unbind())
         })?
         .bind(py);
-    let key = LAST_KEY.with(|c| {
-        if let Some((ft, lg, tup)) = c.borrow().as_ref() {
-            if ft == format_type && lg.as_deref() == lang {
-                return Some(tup.bind(py).clone());
+    let key = KEY_CACHE.with(|c| {
+        let c = c.borrow();
+        if c.lang.as_deref() == lang {
+            for (ft, tup) in &c.entries {
+                if ft == format_type {
+                    return Some(tup.bind(py).clone());
+                }
             }
         }
         None
@@ -1204,12 +1275,15 @@ pub(crate) fn get_format<'py>(
         Some(k) => k,
         None => {
             let k = (PyString::intern(py, format_type), lang).into_pyobject(py)?;
-            LAST_KEY.with(|c| {
-                *c.borrow_mut() = Some((
-                    format_type.to_string(),
-                    lang.map(ToString::to_string),
-                    k.clone().unbind(),
-                ));
+            KEY_CACHE.with(|c| {
+                let mut c = c.borrow_mut();
+                if c.lang.as_deref() != lang {
+                    c.lang = lang.map(ToString::to_string);
+                    c.entries.clear();
+                }
+                if c.entries.len() < 32 {
+                    c.entries.push((format_type.to_string(), k.clone().unbind()));
+                }
             });
             k
         }

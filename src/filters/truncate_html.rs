@@ -16,7 +16,7 @@ use unicode_normalization::UnicodeNormalization;
 use crate::render::context::Rctx;
 use crate::render::value::{escape_html_into, helpers};
 
-use super::strings::{add_truncation_text, entity_end, int_of, tag_end, translated_ellipsis};
+use super::strings::{entity_end, int_of, tag_end, translated_ellipsis};
 use super::{is_err, utils};
 
 /// `django.utils.html.VOID_ELEMENTS`.
@@ -43,7 +43,7 @@ fn tokenize(text: &str) -> Option<Vec<Tok<'_>>> {
         return None;
     }
     let b = text.as_bytes();
-    let mut toks = Vec::new();
+    let mut toks = Vec::with_capacity(16);
     let mut i = 0;
     let mut last = 0;
     while let Some(off) = memchr::memchr2(b'<', b'&', &b[i..]) {
@@ -156,12 +156,6 @@ fn unescape(raw: &str) -> Option<std::borrow::Cow<'_, str>> {
     Some(std::borrow::Cow::Owned(out))
 }
 
-fn escaped(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    escape_html_into(s, &mut out);
-    out
-}
-
 /// Python `str.isspace` (what `\s` matches in a `str` pattern).
 fn py_isspace(c: char) -> bool {
     c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
@@ -222,11 +216,16 @@ fn clen(s: &str) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
-/// Run the parser callbacks over `toks`; `None` → Python.
-fn truncate(toks: &[Tok<'_>], mut remaining: i64, mut mode: Mode<'_>) -> Option<String> {
-    let mut out = String::new();
+/// Run the parser callbacks over `toks`, appending directly into `out`;
+/// returns `false` → Python fallback.
+fn truncate_into(
+    toks: &[Tok<'_>],
+    mut remaining: i64,
+    mut mode: Mode<'_>,
+    out: &mut String,
+) -> bool {
     let mut out_len: i64 = 0;
-    let mut tags: Vec<&str> = Vec::new();
+    let mut tags: Vec<&str> = Vec::with_capacity(8);
     let push = |out: &mut String, out_len: &mut i64, s: &str| {
         out.push_str(s);
         *out_len += clen(s);
@@ -241,11 +240,11 @@ fn truncate(toks: &[Tok<'_>], mut remaining: i64, mut mode: Mode<'_>) -> Option<
     for tok in toks {
         match tok {
             Tok::Start(raw, name, self_closing) => {
-                push(&mut out, &mut out_len, raw);
+                push(out, &mut out_len, raw);
                 if !is_void(name) {
                     tags.push(name.as_ref());
                     if *self_closing {
-                        push_close(&mut out, &mut out_len, name);
+                        push_close(out, &mut out_len, name);
                         if tags.last() == Some(&name.as_ref()) {
                             tags.pop();
                         }
@@ -254,14 +253,16 @@ fn truncate(toks: &[Tok<'_>], mut remaining: i64, mut mode: Mode<'_>) -> Option<
             }
             Tok::End(name) => {
                 if !is_void(name) {
-                    push_close(&mut out, &mut out_len, name);
+                    push_close(out, &mut out_len, name);
                     if tags.last() == Some(&name.as_ref()) {
                         tags.pop();
                     }
                 }
             }
             Tok::Data(raw) => {
-                let data = unescape(raw)?;
+                let Some(data) = unescape(raw) else {
+                    return false;
+                };
                 match &mut mode {
                     Mode::Chars {
                         length,
@@ -276,17 +277,37 @@ fn truncate(toks: &[Tok<'_>], mut remaining: i64, mut mode: Mode<'_>) -> Option<
                             done = true;
                         } else {
                             let keep = usize::try_from(remaining).unwrap_or(0);
-                            let head = match data.char_indices().nth(keep) {
-                                Some((at, _)) => &data[..at],
-                                None => &data[..],
+                            let head = if data.is_ascii() {
+                                if keep < data.len() {
+                                    &data[..keep]
+                                } else {
+                                    &data[..]
+                                }
+                            } else {
+                                match data.char_indices().nth(keep) {
+                                    Some((at, _)) => &data[..at],
+                                    None => &data[..],
+                                }
                             };
-                            let output = escaped(head);
                             if remaining < data_len {
-                                out.push_str(&add_truncation_text(&output, ellipsis));
+                                const KEY: &str = "%(truncated_text)s";
+                                if let Some(pos) = ellipsis.find(KEY) {
+                                    out.push_str(&ellipsis[..pos]);
+                                    escape_html_into(head, out);
+                                    out.push_str(&ellipsis[pos + KEY.len()..]);
+                                } else {
+                                    let start = out.len();
+                                    escape_html_into(head, out);
+                                    if !out[start..].ends_with(*ellipsis) {
+                                        out.push_str(ellipsis);
+                                    }
+                                }
                                 done = true;
                             } else {
                                 remaining -= data_len;
-                                push(&mut out, &mut out_len, &output);
+                                let start = out.len();
+                                escape_html_into(head, out);
+                                out_len += clen(&out[start..]);
                             }
                         }
                     }
@@ -294,13 +315,21 @@ fn truncate(toks: &[Tok<'_>], mut remaining: i64, mut mode: Mode<'_>) -> Option<
                         let words = split_words(&data);
                         let n = i64::try_from(words.len()).unwrap_or(i64::MAX);
                         let keep = usize::try_from(remaining).unwrap_or(0).min(words.len());
-                        let output = escaped(&words[..keep].join(" "));
+                        let start = out.len();
+                        for (idx, w) in words[..keep].iter().enumerate() {
+                            if idx > 0 {
+                                out.push(' ');
+                            }
+                            escape_html_into(w, out);
+                        }
                         if remaining < n {
-                            out.push_str(&add_truncation_text(&output, " …"));
+                            if !out[start..].ends_with(" …") {
+                                out.push_str(" …");
+                            }
                             done = true;
                         } else {
                             remaining -= n;
-                            push(&mut out, &mut out_len, &output);
+                            out_len += clen(&out[start..]);
                         }
                     }
                 }
@@ -317,7 +346,17 @@ fn truncate(toks: &[Tok<'_>], mut remaining: i64, mut mode: Mode<'_>) -> Option<
             out.push('>');
         }
     }
-    Some(out)
+    true
+}
+
+/// Run the parser callbacks over `toks`; `None` → Python.
+fn truncate(toks: &[Tok<'_>], remaining: i64, mode: Mode<'_>, cap: usize) -> Option<String> {
+    let mut out = String::with_capacity(cap);
+    if truncate_into(toks, remaining, mode, &mut out) {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 /// The `str` the stock `Truncator` would wrap, when it is an exact `str`
@@ -399,7 +438,7 @@ pub(crate) fn truncatechars_html<'py>(
                     ellipsis: &ellipsis,
                     raw_len: clen(text),
                 };
-                if let Some(out) = truncate(&toks, (n - width).max(0), mode) {
+                if let Some(out) = truncate(&toks, (n - width).max(0), mode, text.len()) {
                     return Ok(PyString::new(py, &out).into_any());
                 }
             }
@@ -455,13 +494,17 @@ pub(crate) fn truncatechars_html_into<'py>(
         ellipsis: &ellipsis,
         raw_len: clen(text),
     };
-    let Some(res) = truncate(&toks, (n - width).max(0), mode) else {
-        return Ok(false);
-    };
     if escape {
+        let Some(res) = truncate(&toks, (n - width).max(0), mode, text.len()) else {
+            return Ok(false);
+        };
         crate::render::value::escape_html_into(&res, out);
     } else {
-        out.push_str(&res);
+        let mark = out.len();
+        if !truncate_into(&toks, (n - width).max(0), mode, out) {
+            out.truncate(mark);
+            return Ok(false);
+        }
     }
     Ok(true)
 }
@@ -494,13 +537,17 @@ pub(crate) fn truncatewords_html_into<'py>(
     let Some(toks) = tokenize(text) else {
         return Ok(false);
     };
-    let Some(res) = truncate(&toks, n, Mode::Words) else {
-        return Ok(false);
-    };
     if escape {
+        let Some(res) = truncate(&toks, n, Mode::Words, text.len()) else {
+            return Ok(false);
+        };
         crate::render::value::escape_html_into(&res, out);
     } else {
-        out.push_str(&res);
+        let mark = out.len();
+        if !truncate_into(&toks, n, Mode::Words, out) {
+            out.truncate(mark);
+            return Ok(false);
+        }
     }
     Ok(true)
 }
@@ -520,7 +567,7 @@ pub(crate) fn truncatewords_html<'py>(
     };
     if let (Some(n), Some(text)) = (n, plain_text(&s)?) {
         if let Some(toks) = tokenize(text) {
-            if let Some(out) = truncate(&toks, n, Mode::Words) {
+            if let Some(out) = truncate(&toks, n, Mode::Words, text.len()) {
                 return Ok(PyString::new(py, &out).into_any());
             }
         }

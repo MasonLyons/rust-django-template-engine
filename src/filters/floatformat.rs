@@ -502,7 +502,7 @@ pub(super) fn number_format_into(
             None => return Ok(false),
         }
     } else {
-        None
+        super::LangVal::None
     };
     let sep_obj = super::get_format(py, "DECIMAL_SEPARATOR", lang.as_deref(), use_l10n)?;
     let Some(decimal_sep) = exact_str(&sep_obj) else {

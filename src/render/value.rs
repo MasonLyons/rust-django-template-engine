@@ -1679,7 +1679,7 @@ fn native_render_into<'py>(
                 None => return Ok(Native::Localtimed(v)),
             }
         } else {
-            None
+            crate::filters::LangVal::None
         };
         let fmt_type = if is_dt { "DATETIME_FORMAT" } else { "DATE_FORMAT" };
         let fmt = crate::filters::get_format(py, fmt_type, lang.as_deref(), l10n)?;

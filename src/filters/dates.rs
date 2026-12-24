@@ -22,7 +22,7 @@ use std::collections::HashMap;
 
 use crate::render::context::Rctx;
 
-use super::{is_ae, is_te, is_ve, trans_state, utils};
+use super::{is_ae, is_te, is_ve, utils};
 
 /// `value in (None, "")` — `==` semantics per element, identity for None.
 fn none_or_empty(v: &Bound<'_, PyAny>) -> PyResult<bool> {
@@ -722,15 +722,23 @@ fn run_program_into(
     escape: bool,
     out: &mut String,
 ) -> PyResult<bool> {
-    let Some(state) = trans_state(py) else {
+    let Some((real, lang_val)) = super::trans_state_fast(py) else {
         return Ok(false);
     };
-    let (lang, real) = (state.lang, state.real);
+    let lang: &str = if real == 0 {
+        ""
+    } else {
+        match lang_val.as_deref() {
+            Some(s) => s,
+            None => "\0deactivated",
+        }
+    };
     let hit = CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.real != real || c.lang != lang {
             c.real = real;
-            c.lang.clone_from(&lang);
+            c.lang.clear();
+            c.lang.push_str(lang);
             c.programs.clear();
         }
         if let Some((items, needs_esc)) = c.programs.get(fmt) {

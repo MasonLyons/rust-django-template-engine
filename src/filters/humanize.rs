@@ -31,14 +31,7 @@ pub(crate) fn intcomma_into<'py>(
     let py = input.py();
     if args.is_empty() && input.is_exact_instance_of::<PyInt>() {
         if let Ok(n) = input.extract::<i64>() {
-            if let Some(s) = native_intcomma(py, n)? {
-                if escape {
-                    crate::render::value::escape_html_into(&s, out);
-                } else {
-                    out.push_str(&s);
-                }
-                return Ok(true);
-            }
+            return native_intcomma_into(py, n, escape, out);
         }
     }
     Ok(false)
@@ -83,79 +76,90 @@ impl<'py> AddArgs<'py> for Bound<'py, PyTuple> {
     }
 }
 
-fn native_intcomma(py: Python<'_>, n: i64) -> PyResult<Option<String>> {
+fn native_intcomma_into(
+    py: Python<'_>,
+    n: i64,
+    escape: bool,
+    out: &mut String,
+) -> PyResult<bool> {
     let Some(lang) = super::get_language(py) else {
-        return Ok(None);
+        return Ok(false);
     };
     let grouping = super::get_format(py, "NUMBER_GROUPING", lang.as_deref(), true)?;
-    // `intervals = list(grouping)` for a sequence, else `[grouping, 0]`.
-    let mut intervals: Vec<i64> = if let Ok(g) = grouping.cast_exact::<PyInt>() {
+    let mut uniform_group: Option<usize> = None;
+    let mut intervals: Vec<i64> = Vec::new();
+    if let Ok(g) = grouping.cast_exact::<PyInt>() {
         let g: i64 = g.extract()?;
         if g == 0 {
-            return Ok(None);
+            return Ok(false);
         }
-        vec![g, 0]
+        if g > 0 {
+            uniform_group = usize::try_from(g).ok();
+        } else {
+            intervals = vec![g, 0];
+        }
     } else if grouping.is_exact_instance_of::<PyTuple>()
         || grouping.is_exact_instance_of::<PyList>()
     {
-        let mut v = Vec::new();
         for item in grouping.try_iter()? {
             let item = item?;
             let Ok(i) = item.cast_exact::<PyInt>() else {
-                return Ok(None);
+                return Ok(false);
             };
-            v.push(i.extract()?);
+            intervals.push(i.extract()?);
         }
-        // `grouping != 0` holds for any sequence.
-        if v.is_empty() {
-            return Ok(None);
+        if intervals.is_empty() {
+            return Ok(false);
         }
-        v
+        if intervals.len() == 2 && intervals[1] == 0 && intervals[0] > 0 {
+            uniform_group = usize::try_from(intervals[0]).ok();
+        }
     } else {
-        return Ok(None);
-    };
+        return Ok(false);
+    }
     let sep = super::get_format(py, "THOUSAND_SEPARATOR", lang.as_deref(), true)?;
     let Ok(sep) = sep.cast_exact::<PyString>() else {
-        return Ok(None);
+        return Ok(false);
     };
     let sep_str = sep.to_str()?;
-    // Fast path for the common case: constant grouping (e.g. 3) + 1-byte
-    // ASCII separator (e.g. ',' or ' '). Formats directly in a stack buffer.
-    if intervals.len() == 2
-        && intervals[1] == 0
-        && intervals[0] > 0
-        && sep_str.len() == 1
-        && sep_str.is_ascii()
-    {
-        let group = usize::try_from(intervals[0]).unwrap_or(3);
-        let sep_b = sep_str.as_bytes()[0];
-        let mut buf = [0u8; 40];
-        let mut i = buf.len();
-        let mut v = n.unsigned_abs();
-        let mut cnt = 0usize;
-        if v == 0 {
-            i -= 1;
-            buf[i] = b'0';
-        } else {
-            while v > 0 {
-                if cnt == group {
-                    i -= 1;
-                    buf[i] = sep_b;
-                    cnt = 0;
-                }
+    // Fast path for constant grouping (e.g. 3) + 1-byte ASCII separator.
+    if let Some(group) = uniform_group {
+        if sep_str.len() == 1 && sep_str.is_ascii() {
+            let sep_b = sep_str.as_bytes()[0];
+            let mut buf = [0u8; 40];
+            let mut i = buf.len();
+            let mut v = n.unsigned_abs();
+            let mut cnt = 0usize;
+            if v == 0 {
                 i -= 1;
-                buf[i] = b'0' + (v % 10) as u8;
-                v /= 10;
-                cnt += 1;
+                buf[i] = b'0';
+            } else {
+                while v > 0 {
+                    if cnt == group {
+                        i -= 1;
+                        buf[i] = sep_b;
+                        cnt = 0;
+                    }
+                    i -= 1;
+                    buf[i] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                    cnt += 1;
+                }
             }
+            if n < 0 {
+                i -= 1;
+                buf[i] = b'-';
+            }
+            // SAFETY: `buf[i..]` contains only ASCII digits, '-', and ASCII `sep_b`.
+            let s = unsafe { std::str::from_utf8_unchecked(&buf[i..]) };
+            if escape && matches!(sep_b, b'&' | b'<' | b'>' | b'"' | b'\'') {
+                crate::render::value::escape_html_into(s, out);
+            } else {
+                out.push_str(s);
+            }
+            return Ok(true);
         }
-        if n < 0 {
-            i -= 1;
-            buf[i] = b'-';
-        }
-        // SAFETY: `buf[i..]` contains only ASCII digits, '-', and ASCII `sep_b`.
-        let s = unsafe { std::str::from_utf8_unchecked(&buf[i..]) };
-        return Ok(Some(s.to_string()));
+        intervals = vec![i64::try_from(group).unwrap_or(3), 0];
     }
     let sep_rev: String = sep_str.chars().rev().collect();
     let digits = n.unsigned_abs().to_string();
@@ -176,12 +180,29 @@ fn native_intcomma(py: Python<'_>, n: i64) -> PyResult<Option<String>> {
         gd.push(d);
         cnt += 1;
     }
-    let mut out = String::with_capacity(gd.len() + 1);
-    if n < 0 {
-        out.push('-');
+    if escape {
+        let mut tmp = String::with_capacity(gd.len() + 1);
+        if n < 0 {
+            tmp.push('-');
+        }
+        tmp.extend(gd.chars().rev());
+        crate::render::value::escape_html_into(&tmp, out);
+    } else {
+        if n < 0 {
+            out.push('-');
+        }
+        out.extend(gd.chars().rev());
     }
-    out.extend(gd.chars().rev());
-    Ok(Some(out))
+    Ok(true)
+}
+
+fn native_intcomma(py: Python<'_>, n: i64) -> PyResult<Option<String>> {
+    let mut out = String::with_capacity(24);
+    if native_intcomma_into(py, n, false, &mut out)? {
+        Ok(Some(out))
+    } else {
+        Ok(None)
+    }
 }
 
 /// `(context, singular, plural)` of an `ngettext_lazy` / `npgettext_lazy`
@@ -663,10 +684,95 @@ fn intword_globals_stock(py: Python<'_>) -> PyResult<bool> {
         ))
     })?;
     let globals = globals.bind(py);
-    let same = |name: &str, f: &Py<PyAny>| -> PyResult<bool> {
-        Ok(globals.get_item(name)?.is_some_and(|g| g.is(f.bind(py))))
-    };
-    Ok(same("ngettext", ngettext)? && same("defaultfilters", defaultfilters)?)
+    let ok_ng = globals
+        .get_item(pyo3::intern!(py, "ngettext"))?
+        .is_some_and(|g| g.is(ngettext.bind(py)));
+    let ok_df = globals
+        .get_item(pyo3::intern!(py, "defaultfilters"))?
+        .is_some_and(|g| g.is(defaultfilters.bind(py)));
+    Ok(ok_ng && ok_df)
+}
+
+/// Terminal-render fast path for `{{ n|intword }}`.
+pub(crate) fn intword_into<'py>(
+    rc: &mut Rctx<'py>,
+    input: &Bound<'py, PyAny>,
+    args: &[Bound<'py, PyAny>],
+    _ae: Option<bool>,
+    escape: bool,
+    out: &mut String,
+) -> PyResult<bool> {
+    const CONVERTERS: [(i32, &str); 4] = [
+        (6, "%(value)s million"),
+        (9, "%(value)s billion"),
+        (12, "%(value)s trillion"),
+        (15, "%(value)s quadrillion"),
+    ];
+    let py = input.py();
+    if args.is_empty() && input.is_exact_instance_of::<PyInt>() {
+        if let Ok(n) = input.extract::<i64>() {
+            let abs = n.unsigned_abs();
+            if abs < 1_000_000 {
+                return Ok(false);
+            }
+            if abs < 1 << 53 && intword_globals_stock(py)? {
+                #[allow(clippy::cast_precision_loss)]
+                let (value, abs_f) = (n as f64, abs as f64);
+                for (exponent, msgid) in CONVERTERS {
+                    let large = 10f64.powi(exponent);
+                    if abs_f < large * 1000.0 {
+                        let new_value = value / large;
+                        let y = new_value - 1.0;
+                        let r = if y.fract() == 0.0 {
+                            y
+                        } else if y > 0.0 {
+                            y.ceil()
+                        } else {
+                            y.floor()
+                        };
+                        #[allow(clippy::cast_possible_truncation)]
+                        let count = (r as i64 + 1).abs();
+                        let mut ff_buf = String::with_capacity(16);
+                        let py_f = pyo3::types::PyFloat::new(py, new_value).into_any();
+                        let one = [1i64.into_pyobject(py)?.into_any()];
+                        if !super::floatformat::floatformat_into(
+                            rc,
+                            &py_f,
+                            &one,
+                            None,
+                            false,
+                            &mut ff_buf,
+                        )? {
+                            return Ok(false);
+                        }
+                        let tmpl = super::Translator::new(py).cached(msgid, msgid, Some(count))?;
+                        if let Ok(t) = tmpl.cast_exact::<PyString>() {
+                            if let Ok(ts) = t.to_str() {
+                                if let Some(pos) = ts.find("%(value)s") {
+                                    if ts.matches('%').count() == 1 {
+                                        let pre = &ts[..pos];
+                                        let post = &ts[pos + "%(value)s".len()..];
+                                        if escape {
+                                            crate::render::value::escape_html_into(pre, out);
+                                            crate::render::value::escape_html_into(&ff_buf, out);
+                                            crate::render::value::escape_html_into(post, out);
+                                        } else {
+                                            out.push_str(pre);
+                                            out.push_str(&ff_buf);
+                                            out.push_str(post);
+                                        }
+                                        return Ok(true);
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// `intword(value)` for an exact `int` below 2**53 in magnitude (so

@@ -644,8 +644,8 @@ fn reverse_fast<'py>(
         None => PyString::intern(py, "/").clone(),
     };
     let language: Bound<'py, PyAny> = match crate::filters::get_language(py) {
-        Some(Some(l)) => PyString::intern(py, &l).clone().into_any(),
-        Some(None) => py.None().into_bound(py),
+        Some(crate::filters::LangVal::PyStr(l)) => l.into_any(),
+        Some(crate::filters::LangVal::None) => py.None().into_bound(py),
         None => b.settings.bind(py).getattr(pyo3::intern!(py, "LANGUAGE_CODE"))?,
     };
     let key = ReverseKey {
