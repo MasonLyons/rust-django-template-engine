@@ -390,25 +390,49 @@ pub(super) fn number_format(
     out.push_str(sign);
     match grouping {
         Some((mut iv, thousand_sep)) => {
-            let rev_sep: String = thousand_sep.chars().rev().collect();
-            let mut active = iv.remove(0);
-            let mut gd = String::with_capacity(int_part.len() * 2);
-            let mut cnt: i64 = 0;
-            for digit in int_part.chars().rev() {
-                if cnt != 0 && cnt == active {
-                    if !iv.is_empty() {
-                        let nxt = iv.remove(0);
-                        if nxt != 0 {
-                            active = nxt;
-                        }
+            if iv.len() == 2
+                && iv[1] == 0
+                && iv[0] > 0
+                && thousand_sep.len() == 1
+                && thousand_sep.is_ascii()
+                && int_part.is_ascii()
+            {
+                let group = usize::try_from(iv[0]).unwrap_or(3);
+                let n = int_part.len();
+                let first = if n % group == 0 { group } else { n % group };
+                let sep_ch = thousand_sep.as_bytes()[0] as char;
+                if n <= group {
+                    out.push_str(int_part);
+                } else {
+                    out.push_str(&int_part[..first]);
+                    let mut pos = first;
+                    while pos < n {
+                        out.push(sep_ch);
+                        out.push_str(&int_part[pos..pos + group]);
+                        pos += group;
                     }
-                    gd.push_str(&rev_sep);
-                    cnt = 0;
                 }
-                gd.push(digit);
-                cnt += 1;
+            } else {
+                let rev_sep: String = thousand_sep.chars().rev().collect();
+                let mut active = iv.remove(0);
+                let mut gd = String::with_capacity(int_part.len() * 2);
+                let mut cnt: i64 = 0;
+                for digit in int_part.chars().rev() {
+                    if cnt != 0 && cnt == active {
+                        if !iv.is_empty() {
+                            let nxt = iv.remove(0);
+                            if nxt != 0 {
+                                active = nxt;
+                            }
+                        }
+                        gd.push_str(&rev_sep);
+                        cnt = 0;
+                    }
+                    gd.push(digit);
+                    cnt += 1;
+                }
+                out.extend(gd.chars().rev());
             }
-            out.extend(gd.chars().rev());
         }
         None => out.push_str(int_part),
     }

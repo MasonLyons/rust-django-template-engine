@@ -150,6 +150,12 @@ pub struct Rctx<'py> {
     /// Per-render cache of `(rc_frame_ptr, state_id, CycleCounter)` for
     /// `{% cycle %}` / `{% resetcycle %}` (zero alloc when unused).
     pub(crate) cycle_cache: Vec<(usize, usize, Py<crate::tags::cycle::CycleCounter>)>,
+    /// Per-render cache of `(state_id, Template)` for constant-name
+    /// `{% include %}` tags (mirrors `render_context.dicts[0][state_id][name]`,
+    /// which is immutable for the render's lifetime).
+    pub(crate) include_cache: Vec<(usize, Py<PyAny>)>,
+    /// True once `context.template` has been observed non-None in this render.
+    pub(crate) ctx_tmpl_bound: std::cell::Cell<bool>,
     /// Per-render caches of `context.autoescape` / `use_l10n` / `use_tz`
     /// (read on every variable output). Only `{% autoescape %}` (which
     /// updates the cache itself) and Python code holding the context can
@@ -208,6 +214,8 @@ impl<'py> Rctx<'py> {
             plain_int_str: None,
             forstack: Vec::new(),
             cycle_cache: Vec::new(),
+            include_cache: Vec::new(),
+            ctx_tmpl_bound: std::cell::Cell::new(false),
             ae_cache: std::cell::Cell::new(None),
             l10n_cache: std::cell::Cell::new(None),
             tz_cache: std::cell::Cell::new(None),
@@ -286,6 +294,7 @@ impl<'py> Rctx<'py> {
         self.ae_cache.set(None);
         self.l10n_cache.set(None);
         self.tz_cache.set(None);
+        self.ctx_tmpl_bound.set(false);
     }
 
     #[must_use]

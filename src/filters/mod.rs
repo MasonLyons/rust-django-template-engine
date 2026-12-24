@@ -231,6 +231,24 @@ pub(crate) fn trans_state(py: Python<'_>) -> Option<TransState> {
     Some(TransState { lang, real })
 }
 
+/// Return an interned `PyString` for hot static names without allocating.
+#[inline]
+fn intern_key<'py>(py: Python<'py>, name: &str) -> Option<&'py Bound<'py, PyString>> {
+    Some(match name {
+        "get_language" => pyo3::intern!(py, "get_language"),
+        "gettext" => pyo3::intern!(py, "gettext"),
+        "pgettext" => pyo3::intern!(py, "pgettext"),
+        "ngettext" => pyo3::intern!(py, "ngettext"),
+        "npgettext" => pyo3::intern!(py, "npgettext"),
+        "LANGUAGE_CODE" => pyo3::intern!(py, "LANGUAGE_CODE"),
+        "USE_I18N" => pyo3::intern!(py, "USE_I18N"),
+        "USE_TZ" => pyo3::intern!(py, "USE_TZ"),
+        "TIME_ZONE" => pyo3::intern!(py, "TIME_ZONE"),
+        "USE_THOUSAND_SEPARATOR" => pyo3::intern!(py, "USE_THOUSAND_SEPARATOR"),
+        _ => return None,
+    })
+}
+
 /// Live `settings.<name>`.
 ///
 /// Django caches every setting value it reads in `LazySettings.__dict__`
@@ -260,6 +278,12 @@ pub(crate) fn setting<'py>(py: Python<'py>, name: &str) -> Option<Bound<'py, PyA
         })
         .ok()?
         .bind(py);
+    if let Some(k) = intern_key(py, name) {
+        return match cache.get_item(k).ok().flatten() {
+            Some(v) => Some(v),
+            None => settings.getattr(k).ok(),
+        };
+    }
     match cache.get_item(name).ok().flatten() {
         Some(v) => Some(v),
         None => settings.getattr(name).ok(),
@@ -289,7 +313,12 @@ fn trans_impl(py: Python<'_>, name: &str) -> Option<TransImpl> {
             ))
         })
         .ok()?;
-    let Some(resolved) = trans.bind(py).get_item(name).ok()? else {
+    let resolved = if let Some(k) = intern_key(py, name) {
+        trans.bind(py).get_item(k).ok()?
+    } else {
+        trans.bind(py).get_item(name).ok()?
+    };
+    let Some(resolved) = resolved else {
         return Some(if setting(py, "USE_I18N")?.is_truthy().ok()? {
             TransImpl::Real
         } else {
@@ -297,11 +326,12 @@ fn trans_impl(py: Python<'_>, name: &str) -> Option<TransImpl> {
         });
     };
     let is = |d: &Py<PyDict>| {
-        d.bind(py)
-            .get_item(name)
-            .ok()
-            .flatten()
-            .is_some_and(|f| f.is(&resolved))
+        let hit = if let Some(k) = intern_key(py, name) {
+            d.bind(py).get_item(k).ok().flatten()
+        } else {
+            d.bind(py).get_item(name).ok().flatten()
+        };
+        hit.is_some_and(|f| f.is(&resolved))
     };
     if is(real) {
         Some(TransImpl::Real)

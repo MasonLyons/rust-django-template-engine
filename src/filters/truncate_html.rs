@@ -14,7 +14,7 @@ use pyo3::types::PyString;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::render::context::Rctx;
-use crate::render::value::{escape_html, helpers};
+use crate::render::value::{escape_html_into, helpers};
 
 use super::strings::{add_truncation_text, entity_end, int_of, tag_end, translated_ellipsis};
 use super::{is_err, utils};
@@ -31,8 +31,8 @@ fn is_void(name: &str) -> bool {
 
 enum Tok<'a> {
     /// Raw start tag text (`get_starttag_text()`), lowercased name, `/>`.
-    Start(&'a str, String, bool),
-    End(String),
+    Start(&'a str, std::borrow::Cow<'a, str>, bool),
+    End(std::borrow::Cow<'a, str>),
     /// Raw text run (charrefs not yet converted).
     Data(&'a str),
 }
@@ -62,7 +62,12 @@ fn tokenize(text: &str) -> Option<Vec<Tok<'_>>> {
             .iter()
             .position(|c| !c.is_ascii_alphanumeric())
             .map_or(b.len(), |n| name_start + n);
-        let name = text[name_start..name_end].to_ascii_lowercase();
+        let raw_name = &text[name_start..name_end];
+        let name = if raw_name.bytes().any(|c| c.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(raw_name.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(raw_name)
+        };
         if end_tag {
             toks.push(Tok::End(name));
         } else {
@@ -152,7 +157,9 @@ fn unescape(raw: &str) -> Option<std::borrow::Cow<'_, str>> {
 }
 
 fn escaped(s: &str) -> String {
-    escape_html(s).unwrap_or_else(|| s.to_string())
+    let mut out = String::with_capacity(s.len());
+    escape_html_into(s, &mut out);
+    out
 }
 
 /// Python `str.isspace` (what `\s` matches in a `str` pattern).
@@ -218,16 +225,22 @@ fn truncate(toks: &[Tok<'_>], mut remaining: i64, mut mode: Mode<'_>) -> Option<
         out.push_str(s);
         *out_len += clen(s);
     };
+    let push_close = |out: &mut String, out_len: &mut i64, name: &str| {
+        out.push_str("</");
+        out.push_str(name);
+        out.push('>');
+        *out_len += 3 + i64::try_from(name.len()).unwrap_or(0);
+    };
     let mut done = false;
     for tok in toks {
         match tok {
             Tok::Start(raw, name, self_closing) => {
                 push(&mut out, &mut out_len, raw);
                 if !is_void(name) {
-                    tags.push(name);
+                    tags.push(name.as_ref());
                     if *self_closing {
-                        push(&mut out, &mut out_len, &format!("</{name}>"));
-                        if tags.last() == Some(&name.as_str()) {
+                        push_close(&mut out, &mut out_len, name);
+                        if tags.last() == Some(&name.as_ref()) {
                             tags.pop();
                         }
                     }
@@ -235,8 +248,8 @@ fn truncate(toks: &[Tok<'_>], mut remaining: i64, mut mode: Mode<'_>) -> Option<
             }
             Tok::End(name) => {
                 if !is_void(name) {
-                    push(&mut out, &mut out_len, &format!("</{name}>"));
-                    if tags.last() == Some(&name.as_str()) {
+                    push_close(&mut out, &mut out_len, name);
+                    if tags.last() == Some(&name.as_ref()) {
                         tags.pop();
                     }
                 }

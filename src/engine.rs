@@ -1592,12 +1592,17 @@ pub(crate) fn try_render_child_inline<'py>(
         rc_dicts.append(PyDict::new(py))?;
         Some((prev, rc_dicts))
     };
-    let bound = rctx.ctx.getattr(k_template)?.is_none();
-    if bound {
+    let bound = if rctx.ctx_tmpl_bound.get() {
+        false
+    } else if rctx.ctx.getattr(k_template)?.is_none() {
         rctx.ctx.setattr(k_template, child)?;
-        let name = child.getattr(intern!(py, "name"))?;
-        rctx.ctx.setattr(intern!(py, "template_name"), &name)?;
-    }
+        let name = child.borrow().name.clone_ref(py);
+        rctx.ctx.setattr(intern!(py, "template_name"), name)?;
+        true
+    } else {
+        rctx.ctx_tmpl_bound.set(true);
+        false
+    };
     let prev_dbg = rctx.dbg.take();
     let start = out.len();
     let body = {

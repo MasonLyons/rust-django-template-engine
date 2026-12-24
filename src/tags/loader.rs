@@ -540,11 +540,17 @@ fn const_name_fast(
         return Ok(false);
     }
     let py = rctx.py();
-    let name_b = match slot.get() {
-        Some(Some(t)) => t.bind(py).clone().into_any(),
-        Some(None) => return Ok(false),
-        None => {
-            match PyTuple::new(py, [PyString::new(py, name)]).map(Bound::unbind) {
+    let template = if let Some((_, cached_t)) = rctx
+        .include_cache
+        .iter()
+        .find(|(sid, _)| *sid == state_id)
+    {
+        cached_t.bind(py).clone()
+    } else {
+        let name_b = match slot.get() {
+            Some(Some(t)) => t.bind(py).clone().into_any(),
+            Some(None) => return Ok(false),
+            None => match PyTuple::new(py, [PyString::new(py, name)]).map(Bound::unbind) {
                 Ok(t) => {
                     let _ = slot.set(Some(t.clone_ref(py)));
                     t.into_bound(py).into_any()
@@ -553,10 +559,12 @@ fn const_name_fast(
                     let _ = slot.set(None);
                     return Err(e);
                 }
-            }
-        }
+            },
+        };
+        let t = select_cached_template(rctx, state_id, &name_b)?;
+        rctx.include_cache.push((state_id, t.clone().unbind()));
+        t
     };
-    let template = select_cached_template(rctx, state_id, &name_b)?;
     let values = build_include_values(rctx, with, with_keys)?;
     // Cache hits are usually native dtl Templates: route through the inline
     // path so both plain and `with`-parameterized includes reuse `rctx`.
